@@ -40,15 +40,16 @@ function saveBalances() {
 const client = new Client({
     authStrategy: new LocalAuth({ dataPath: DATA_DIR }), // Saves login session to the persistent directory
     puppeteer: {
-        protocolTimeout: 60000, // Increase protocol timeout to 60 seconds
+        protocolTimeout: 60000, 
         args: [
             '--no-sandbox',
             '--disable-setuid-sandbox',
             '--disable-dev-shm-usage',
-            '--disable-gpu',
+            '--disable-accelerated-2d-canvas',
+            '--no-first-run',
             '--no-zygote',
-            '--single-process'
-        ] // Memory-saving args for cloud hosting (Render/Railway Docker)
+            '--disable-gpu'
+        ] 
     }
 });
 
