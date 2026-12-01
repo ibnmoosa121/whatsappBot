@@ -1,45 +1,37 @@
 require('dotenv').config();
 
-const { Client, LocalAuth } = require('whatsapp-web.js');
+const fs = require('fs');
+const path = require('path');
 const qrcode = require('qrcode-terminal');
 const express = require('express');
+const pino = require('pino');
 const { MemoryStore } = require('./memoryStore');
 const { AIAssistant } = require('./assistant');
 const { calculateInput, formatNumber } = require('./calculator');
 
 // Allow overriding the data directory via environment variable for Railway persistent volume
 const DATA_DIR = process.env.DATA_DIR || __dirname;
+const AUTH_DIR = path.join(DATA_DIR, 'baileys_auth');
 
 const store = new MemoryStore(DATA_DIR);
 const assistant = new AIAssistant(store);
 
-const client = new Client({
-    authStrategy: new LocalAuth({ dataPath: DATA_DIR }), // Saves login session to the persistent directory
-    puppeteer: {
-        protocolTimeout: 60000,
-        args: [
-            '--no-sandbox',
-            '--disable-setuid-sandbox',
-            '--disable-dev-shm-usage',
-            '--disable-accelerated-2d-canvas',
-            '--no-first-run',
-            '--no-zygote',
-            '--disable-gpu'
-        ]
-    }
-});
-
+let sock = null;
+let baileys = null;
 let currentQR = '';
+let isConnected = false;
+let reconnectAttempts = 0;
+let reconnectTimer = null;
 
 // Loop prevention & per-chat state
 const sentBotMessageIds = new Set();
 const recentBotBodies = new Map(); // `${chatId}::${body}` -> expiresAtMs
 const chatQueues = new Map(); // Serialize replies per chatId
 const lastCalcResults = new Map(); // chatId -> last numeric /calc result for chaining
-const recentRawMessages = new Map(); // chatId -> fallback ring buffer of recent messages
 
-// Short-lived cache of WhatsApp chat directory (avoids hammering Puppeteer getChats)
-let chatDirectoryCache = { ts: 0, chats: [] };
+// Chat directory cache (groups + known DM names)
+const knownChats = new Map(); // chatId -> { chatId, name, isGroup }
+let groupSyncTs = 0;
 
 function rememberOutgoingBody(chatId, text) {
     const now = Date.now();
@@ -49,14 +41,14 @@ function rememberOutgoingBody(chatId, text) {
     recentBotBodies.set(`${chatId}::${text.trim()}`, now + 20000);
 }
 
-function isBotSelfMessage(msg, chatId) {
-    if (!msg.fromMe) return false;
-    const serializedId = msg.id && msg.id._serialized;
-    if (serializedId && sentBotMessageIds.has(serializedId)) {
-        sentBotMessageIds.delete(serializedId);
+function isBotSelfMessage(msg, chatId, body) {
+    if (!msg.key?.fromMe) return false;
+    const msgId = msg.key.id;
+    if (msgId && sentBotMessageIds.has(msgId)) {
+        sentBotMessageIds.delete(msgId);
         return true;
     }
-    const bodyKey = `${chatId}::${(msg.body || '').trim()}`;
+    const bodyKey = `${chatId}::${body.trim()}`;
     const exp = recentBotBodies.get(bodyKey);
     if (exp && exp >= Date.now()) {
         return true;
@@ -64,20 +56,21 @@ function isBotSelfMessage(msg, chatId) {
     return false;
 }
 
-function recordRawMessage(chatId, sender, body) {
-    if (!body) return;
-    if (!recentRawMessages.has(chatId)) {
-        recentRawMessages.set(chatId, []);
-    }
-    const list = recentRawMessages.get(chatId);
-    list.push({
-        sender: sender || 'Unknown',
-        body,
-        time: new Date().toISOString()
-    });
-    if (list.length > 40) {
-        list.splice(0, list.length - 40);
-    }
+function extractMessageText(msg) {
+    if (!msg || !msg.message) return '';
+    const content = baileys?.normalizeMessageContent
+        ? baileys.normalizeMessageContent(msg.message)
+        : msg.message;
+    if (!content) return '';
+
+    return (
+        content.conversation ||
+        content.extendedTextMessage?.text ||
+        content.imageMessage?.caption ||
+        content.videoMessage?.caption ||
+        content.documentMessage?.caption ||
+        ''
+    ).trim();
 }
 
 function splitMessage(text, maxLen = 4000) {
@@ -102,13 +95,14 @@ function splitMessage(text, maxLen = 4000) {
 }
 
 async function sendBotMessage(chatId, text) {
+    if (!sock) throw new Error('WhatsApp socket not connected yet.');
     const chunks = splitMessage(text);
     for (const chunk of chunks) {
         rememberOutgoingBody(chatId, chunk);
-        const sent = await client.sendMessage(chatId, chunk);
-        const serializedId = sent && sent.id && sent.id._serialized;
-        if (serializedId) {
-            sentBotMessageIds.add(serializedId);
+        const sent = await sock.sendMessage(chatId, { text: chunk });
+        const sentId = sent?.key?.id;
+        if (sentId) {
+            sentBotMessageIds.add(sentId);
             if (sentBotMessageIds.size > 500) {
                 const first = sentBotMessageIds.values().next().value;
                 sentBotMessageIds.delete(first);
@@ -117,61 +111,74 @@ async function sendBotMessage(chatId, text) {
     }
 }
 
-async function getSenderName(msg) {
-    if (msg.fromMe) return 'Owner';
-    if (msg._data && msg._data.notifyName) return msg._data.notifyName;
-    try {
-        const contact = await msg.getContact();
-        return contact.pushname || contact.name || contact.number || '';
-    } catch {
-        return '';
-    }
+function upsertKnownChat(chatId, name, isGroup) {
+    if (!chatId || chatId === 'status@broadcast') return;
+    const existing = knownChats.get(chatId);
+    const cleanedName = String(name || '').trim();
+    knownChats.set(chatId, {
+        chatId,
+        name: cleanedName || existing?.name || chatId.split('@')[0],
+        isGroup: typeof isGroup === 'boolean' ? isGroup : chatId.endsWith('@g.us')
+    });
 }
 
-async function getChatNameSafe(msg, fallbackId) {
-    try {
-        const chat = await msg.getChat();
-        return (chat && chat.name) || fallbackId;
-    } catch {
-        return fallbackId;
-    }
-}
-
-async function getWhatsAppChatDirectory(forceRefresh = false) {
+async function syncGroupDirectory(forceRefresh = false) {
     const now = Date.now();
-    if (!forceRefresh && chatDirectoryCache.chats.length > 0 && now - chatDirectoryCache.ts < 60000) {
-        return chatDirectoryCache.chats;
+    if (!sock || !isConnected) return Array.from(knownChats.values());
+    if (!forceRefresh && now - groupSyncTs < 60000 && groupSyncTs > 0) {
+        return Array.from(knownChats.values());
     }
     try {
-        const rawChats = await Promise.race([
-            client.getChats(),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('getChats timeout')), 20000))
+        const groups = await Promise.race([
+            sock.groupFetchAllParticipating(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('groupFetch timeout')), 15000))
         ]);
-        const mapped = (rawChats || [])
-            .filter((c) => c && c.id && c.id._serialized && c.id._serialized !== 'status@broadcast')
-            .map((c) => ({
-                chatId: c.id._serialized,
-                name: (c.name || c.id.user || c.id._serialized).trim(),
-                isGroup: Boolean(c.isGroup || c.id._serialized.includes('@g.us'))
-            }));
-        chatDirectoryCache = { ts: now, chats: mapped };
-        return mapped;
+        for (const [jid, meta] of Object.entries(groups || {})) {
+            upsertKnownChat(jid, meta?.subject || jid, true);
+        }
+        groupSyncTs = now;
     } catch (err) {
-        console.warn('⚠️ Failed to refresh chat directory:', err.message);
-        return chatDirectoryCache.chats;
+        console.warn('⚠️ Failed to sync group directory:', err.message);
     }
+    return Array.from(knownChats.values());
 }
 
-function createChatController({ currentChatId, currentChatName, currentMsg, canManageOtherChats }) {
+async function getChatName(chatId, isGroup) {
+    const cached = knownChats.get(chatId);
+    if (cached && cached.name && cached.name !== chatId.split('@')[0]) {
+        return cached.name;
+    }
+    if (isGroup && sock && isConnected) {
+        try {
+            const meta = await sock.groupMetadata(chatId);
+            if (meta?.subject) {
+                upsertKnownChat(chatId, meta.subject, true);
+                return meta.subject;
+            }
+        } catch {
+            // Fall through to cached/fallback name
+        }
+    }
+    return cached?.name || chatId;
+}
+
+function getSenderName(msg) {
+    if (msg.key?.fromMe) return 'Owner';
+    if (msg.pushName && msg.pushName.trim()) return msg.pushName.trim();
+    const jid = msg.key?.participant || msg.key?.remoteJid || '';
+    return jid.split('@')[0] || 'Member';
+}
+
+function createChatController({ currentChatId, currentChatName, canManageOtherChats }) {
     return {
         async listChats({ query = '', groupsOnly = true } = {}) {
             if (!canManageOtherChats) {
                 return { error: 'Listing other chats is only allowed from your private Boss Chat.' };
             }
-            const dir = await getWhatsAppChatDirectory();
+            const dir = await syncGroupDirectory();
             const q = String(query || '').trim().toLowerCase();
             const filtered = dir
-                .filter((c) => (!groupsOnly || c.isGroup))
+                .filter((c) => !groupsOnly || c.isGroup)
                 .filter((c) => !q || c.name.toLowerCase().includes(q))
                 .slice(0, 30)
                 .map((c) => {
@@ -199,23 +206,22 @@ function createChatController({ currentChatId, currentChatName, currentMsg, canM
                 return { error: 'Managing other chats/groups is only allowed from your private Boss Chat.' };
             }
 
-            // Direct WhatsApp chat ID
-            if (/@(g|c)\.us$/i.test(raw)) {
-                const dir = await getWhatsAppChatDirectory();
+            // Direct WhatsApp JID
+            if (/@(g\.us|s\.whatsapp\.net|lid|c\.us)$/i.test(raw)) {
+                const dir = await syncGroupDirectory();
                 const hit = dir.find((c) => c.chatId === raw);
                 return { chatId: raw, name: hit ? hit.name : raw };
             }
 
             const needle = raw.toLowerCase();
-            const dir = await getWhatsAppChatDirectory();
-            // Merge known ledgers in case directory cache is empty
+            const dir = await syncGroupDirectory();
             const knownById = new Map(dir.map((c) => [c.chatId, c]));
             for (const l of store.getAllLedgersOverview()) {
                 if (!knownById.has(l.chatId)) {
                     knownById.set(l.chatId, {
                         chatId: l.chatId,
                         name: l.chatName || l.chatId,
-                        isGroup: l.chatId.includes('@g.us')
+                        isGroup: l.chatId.endsWith('@g.us')
                     });
                 }
             }
@@ -260,27 +266,7 @@ function createChatController({ currentChatId, currentChatName, currentMsg, canM
         },
 
         async fetchRecentMessages(targetChatId, limit = 25) {
-            try {
-                const chat =
-                    targetChatId === currentChatId
-                        ? await currentMsg.getChat()
-                        : await client.getChatById(targetChatId);
-                const fetched = await chat.fetchMessages({ limit });
-                if (Array.isArray(fetched) && fetched.length > 0) {
-                    return fetched
-                        .filter((m) => m.body && m.body.trim())
-                        .map((m) => ({
-                            sender: m.fromMe
-                                ? 'Owner/Bot'
-                                : (m._data && m._data.notifyName) || m.author || m.from || 'Member',
-                            body: m.body.trim(),
-                            time: m.timestamp ? new Date(m.timestamp * 1000).toISOString() : ''
-                        }));
-                }
-            } catch (err) {
-                console.warn(`⚠️ fetchMessages(${targetChatId}) failed, using buffer:`, err.message);
-            }
-            return (recentRawMessages.get(targetChatId) || []).slice(-limit);
+            return store.getRecentMessages(targetChatId, limit);
         }
     };
 }
@@ -345,6 +331,7 @@ function formatBotStatusMessage(chatId) {
     const isBossChat = store.isAssistantChat(chatId);
     const ledger = store.getLedger(chatId);
     const activeLedgers = store.getEnabledLedgerChats().length;
+    const ramMB = Math.round(process.memoryUsage().rss / (1024 * 1024));
 
     return (
         `🤖 *WhatsApp AI Assistant & Accountant*\n\n` +
@@ -358,8 +345,17 @@ function formatBotStatusMessage(chatId) {
         `• _"Check recent messages in SBT and give me the balance"_\n` +
         `• _"Undo the last entry in SBT" / "Reset this chat"_\n\n` +
         `_This chat:_ Boss Chat *${isBossChat ? 'ON' : 'OFF'}* | Auto-Ledger *${ledger.enabled ? (ledger.autoReply ? 'ON' : 'SILENT') : 'OFF'}*\n` +
-        `_Tracked groups:_ *${activeLedgers}* | _Memories:_ *${store.getMemories().length}*`
+        `_Tracked groups:_ *${activeLedgers}* | _Memories:_ *${store.getMemories().length}* | _RAM:_ *${ramMB} MB*`
     );
+}
+
+async function setTyping(chatId, typing) {
+    if (!sock || !isConnected) return;
+    try {
+        await sock.sendPresenceUpdate(typing ? 'composing' : 'paused', chatId);
+    } catch {
+        // Non-fatal
+    }
 }
 
 async function handleAIRequest(msg, chatId, isGroup, promptText) {
@@ -371,23 +367,16 @@ async function handleAIRequest(msg, chatId, isGroup, promptText) {
         return;
     }
 
-    let chat = null;
-    try {
-        chat = await msg.getChat();
-        await chat.sendStateTyping();
-    } catch {
-        // Non-fatal if typing state fails
-    }
+    await setTyping(chatId, true);
 
     try {
-        const senderName = await getSenderName(msg);
-        const chatName = (chat && chat.name) || (await getChatNameSafe(msg, chatId));
-        // Cross-group management is allowed in your Boss Chat or when sent from the bot owner's account
-        const canManageOtherChats = store.isAssistantChat(chatId) || Boolean(msg.fromMe);
+        const senderName = getSenderName(msg);
+        const chatName = await getChatName(chatId, isGroup);
+        // Cross-group management is allowed in your Boss Chat or when sent from your own WhatsApp account
+        const canManageOtherChats = store.isAssistantChat(chatId) || Boolean(msg.key?.fromMe);
         const chatController = createChatController({
             currentChatId: chatId,
             currentChatName: chatName,
-            currentMsg: msg,
             canManageOtherChats
         });
 
@@ -410,13 +399,7 @@ async function handleAIRequest(msg, chatId, isGroup, promptText) {
             `⚠️ Sorry, I couldn't reach the AI right now (${err.message}). Please try again in a moment.`
         );
     } finally {
-        if (chat) {
-            try {
-                await chat.clearState();
-            } catch {
-                // Ignore clearState errors
-            }
-        }
+        await setTyping(chatId, false);
     }
 }
 
@@ -425,8 +408,8 @@ async function handlePassiveAccountant(msg, chatId, isGroup, body) {
     if (!looksLikeTransactionOrCalc(body)) return;
 
     try {
-        const senderName = await getSenderName(msg);
-        const chatName = await getChatNameSafe(msg, chatId);
+        const senderName = getSenderName(msg);
+        const chatName = await getChatName(chatId, isGroup);
         const { shouldReply, reply, model } = await assistant.processAccountantMessage({
             chatId,
             chatName,
@@ -444,13 +427,7 @@ async function handlePassiveAccountant(msg, chatId, isGroup, body) {
     }
 }
 
-async function handleIncomingMessage(msg, chatId, isGroup) {
-    const body = (msg.body || '').trim();
-    if (!body) return;
-
-    const senderName = await getSenderName(msg);
-    recordRawMessage(chatId, senderName, body);
-
+async function handleIncomingMessage(msg, chatId, isGroup, body) {
     // Only 3 commands: /ai, /calc, /bot
     const cmdMatch = body.match(/^\/(ai|calc|bot)(?:\s+([\s\S]+))?$/i);
 
@@ -528,95 +505,210 @@ async function handleIncomingMessage(msg, chatId, isGroup) {
     }
 }
 
-client.on('qr', (qr) => {
-    qrcode.generate(qr, { small: true });
-    currentQR = qr;
-    console.log('\n=============================================');
-    console.log('🔗 CLICK THIS LINK TO SEE YOUR QR CODE IMG:');
-    console.log(`https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qr)}`);
-    console.log('=============================================\n');
-});
+function scheduleReconnect(delayMs) {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        startWhatsApp().catch((err) => {
+            console.error('❌ Failed to restart WhatsApp socket:', err.message);
+            scheduleReconnect(10000);
+        });
+    }, delayMs);
+}
 
-client.on('ready', () => {
-    currentQR = '';
-    console.log(`WhatsApp AI Assistant is online! (Model: ${assistant.primaryModel})`);
-    console.log(`📂 Data directory: ${DATA_DIR}`);
-    console.log(`💬 Boss chats: ${store.getAssistantChats().length}`);
-    console.log(`📒 Auto-accountant groups: ${store.getEnabledLedgerChats().length}`);
-    console.log(`🧠 Saved long-term memories: ${store.getMemories().length}`);
-
-    if (!assistant.isConfigured()) {
-        console.warn('⚠️ WARNING: GROQ_API_KEY (or AI_API_KEY) is not set!');
+async function startWhatsApp() {
+    if (!baileys) {
+        baileys = await import('@whiskeysockets/baileys');
     }
 
-    // 1. Aggressive Watchdog: Pings WhatsApp servers every 5 minutes
-    setInterval(async () => {
-        try {
-            const state = await Promise.race([
-                client.getState(),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('Watchdog timeout')), 60000))
-            ]);
+    const {
+        default: makeWASocket,
+        useMultiFileAuthState,
+        makeCacheableSignalKeyStore,
+        fetchLatestBaileysVersion,
+        DisconnectReason,
+        Browsers,
+        isJidGroup,
+        isJidBroadcast,
+        isJidStatusBroadcast,
+        isJidNewsletter
+    } = baileys;
 
-            if (state && state !== 'CONNECTED') {
-                console.log('❌ Watchdog detected broken connection:', state);
-                process.exit(0);
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'silent' });
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+
+    let version;
+    try {
+        const latest = await fetchLatestBaileysVersion();
+        version = latest.version;
+    } catch (err) {
+        console.warn('⚠️ Could not fetch latest WA version, using Baileys default:', err.message);
+    }
+
+    sock = makeWASocket({
+        version,
+        logger,
+        auth: {
+            creds: state.creds,
+            keys: makeCacheableSignalKeyStore(state.keys, logger)
+        },
+        browser: Browsers.ubuntu('Chrome'),
+        markOnlineOnConnect: false,
+        syncFullHistory: false,
+        keepAliveIntervalMs: 30000,
+        generateHighQualityLinkPreview: false
+    });
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
+
+        if (qr) {
+            currentQR = qr;
+            isConnected = false;
+            qrcode.generate(qr, { small: true });
+            console.log('\n=============================================');
+            console.log('🔗 CLICK THIS LINK TO SEE YOUR QR CODE IMG:');
+            console.log(`https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qr)}`);
+            console.log('=============================================\n');
+        }
+
+        if (connection === 'open') {
+            currentQR = '';
+            isConnected = true;
+            reconnectAttempts = 0;
+            const ramMB = Math.round(process.memoryUsage().rss / (1024 * 1024));
+            console.log(`✅ WhatsApp AI Assistant (Baileys) is online! (Model: ${assistant.primaryModel}, RAM: ${ramMB} MB)`);
+            console.log(`📂 Data directory: ${DATA_DIR}`);
+            console.log(`💬 Boss chats: ${store.getAssistantChats().length}`);
+            console.log(`📒 Auto-accountant groups: ${store.getEnabledLedgerChats().length}`);
+            console.log(`🧠 Saved long-term memories: ${store.getMemories().length}`);
+
+            if (!assistant.isConfigured()) {
+                console.warn('⚠️ WARNING: GROQ_API_KEY (or AI_API_KEY) is not set!');
             }
-        } catch (err) {
-            console.error('❌ Watchdog detected freeze or crash. Rebooting...', err.message);
-            process.exit(0);
+
+            // Populate group directory in the background for cross-group Boss Chat commands
+            syncGroupDirectory(true).catch(() => {});
         }
-    }, 5 * 60 * 1000);
 
-    // 2. Memory Wipe: Reboot gracefully every 6 hours exactly to prevent memory-related freezes
-    setTimeout(() => {
-        console.log('🔄 Performing 6-hour scheduled memory clear...');
-        process.exit(0);
-    }, 6 * 60 * 60 * 1000);
+        if (connection === 'close') {
+            isConnected = false;
+            const statusCode = lastDisconnect?.error?.output?.statusCode;
+            const reasonText = lastDisconnect?.error?.message || String(statusCode || 'unknown');
+            console.log(`❌ WhatsApp connection closed (code=${statusCode}): ${reasonText}`);
 
-    // 3. Keep-Alive: Prevent inactivity sleep by fetching chats every 10 minutes
-    setInterval(async () => {
-        const time = new Date().toLocaleTimeString();
-        try {
-            console.log(`💓 [${time}] Sending keep-alive heartbeat...`);
-            await Promise.race([
-                client.getChats(),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('Heartbeat Timeout')), 30000))
-            ]);
-        } catch (err) {
-            console.error(`❌ [${time}] Keep-alive failed:`, err.message);
+            if (statusCode === DisconnectReason.loggedOut) {
+                console.log('🔑 Session logged out. Clearing auth folder to generate a fresh QR code...');
+                currentQR = '';
+                try {
+                    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+                } catch (err) {
+                    console.error('Failed to clear auth dir:', err.message);
+                }
+                scheduleReconnect(2000);
+                return;
+            }
+
+            if (statusCode === DisconnectReason.restartRequired) {
+                console.log('🔄 WhatsApp requested stream restart (normal after QR scan). Reconnecting...');
+                scheduleReconnect(1000);
+                return;
+            }
+
+            if (statusCode === DisconnectReason.connectionReplaced) {
+                console.log('⚠️ Connection replaced by another session. Waiting 15s before retry...');
+                scheduleReconnect(15000);
+                return;
+            }
+
+            reconnectAttempts++;
+            const backoff = Math.min(3000 * Math.pow(1.5, reconnectAttempts - 1), 30000);
+            console.log(`🔄 Reconnecting in ${Math.round(backoff / 1000)}s (attempt ${reconnectAttempts})...`);
+            scheduleReconnect(backoff);
         }
-    }, 10 * 60 * 1000); // 10 minutes
-});
+    });
 
-// Auto-healing: If connection drops, crash the app so Railway auto-reboots and reconnects it fresh
-client.on('disconnected', (reason) => {
-    console.log('❌ WhatsApp Disconnected:', reason);
-    console.log('Rebooting container to reconnect...');
-    process.exit(0);
-});
+    // Keep chat/group directory updated passively
+    sock.ev.on('chats.upsert', (chats) => {
+        for (const c of chats || []) {
+            if (c?.id) upsertKnownChat(c.id, c.name || c.subject || '', c.id.endsWith('@g.us'));
+        }
+    });
 
-client.on('auth_failure', (msg) => {
-    console.error('❌ Authentication failed:', msg);
-    process.exit(0);
-});
+    sock.ev.on('groups.upsert', (groups) => {
+        for (const g of groups || []) {
+            if (g?.id) upsertKnownChat(g.id, g.subject || '', true);
+        }
+    });
 
-client.on('message_create', (msg) => {
-    // When YOU send a message, the chat ID is in msg.to. Otherwise, it's msg.from.
-    const chatId = msg.fromMe ? msg.to : msg.from;
-    if (!chatId || chatId === 'status@broadcast') return;
+    sock.ev.on('groups.update', (updates) => {
+        for (const u of updates || []) {
+            if (u?.id && u?.subject) upsertKnownChat(u.id, u.subject, true);
+        }
+    });
 
-    // Never respond to our own bot replies
-    if (isBotSelfMessage(msg, chatId)) return;
+    // Capture initial history sync messages & chat names without triggering replies
+    sock.ev.on('messaging-history.set', ({ chats, messages }) => {
+        for (const c of chats || []) {
+            if (c?.id) upsertKnownChat(c.id, c.name || c.subject || '', c.id.endsWith('@g.us'));
+        }
+        for (const m of messages || []) {
+            const jid = m?.key?.remoteJid;
+            if (!jid || isJidStatusBroadcast(jid) || isJidBroadcast(jid) || isJidNewsletter(jid)) continue;
+            const text = extractMessageText(m);
+            if (!text) continue;
+            const ts = m.messageTimestamp ? new Date(Number(m.messageTimestamp) * 1000).toISOString() : '';
+            store.recordRecentMessage(jid, {
+                id: m.key.id,
+                sender: getSenderName(m),
+                body: text,
+                time: ts
+            });
+        }
+    });
 
-    const isGroup = chatId.includes('@g.us');
-    console.log(`📨 [${isGroup ? 'Group' : 'DM'}] Chat ID: ${chatId}`);
+    sock.ev.on('messages.upsert', (event) => {
+        const msgs = event?.messages || [];
+        const isLiveNotify = event?.type === 'notify';
 
-    enqueueForChat(chatId, () => handleIncomingMessage(msg, chatId, isGroup));
-});
+        for (const msg of msgs) {
+            const chatId = msg?.key?.remoteJid;
+            if (!chatId) continue;
+            if (isJidStatusBroadcast(chatId) || isJidBroadcast(chatId) || isJidNewsletter(chatId)) continue;
 
-client.initialize();
+            const body = extractMessageText(msg);
+            if (!body) continue;
 
-// Setup a simple Express App to accept HTTP pings unconditionally.
+            // Record every non-empty message (live or synced) into rolling buffer for read_chat_messages
+            const ts = msg.messageTimestamp ? new Date(Number(msg.messageTimestamp) * 1000).toISOString() : '';
+            store.recordRecentMessage(chatId, {
+                id: msg.key.id,
+                sender: getSenderName(msg),
+                body,
+                time: ts
+            });
+
+            // Only respond to live incoming/outgoing notifications (never history replay)
+            if (!isLiveNotify) continue;
+
+            // Never respond to our own bot replies
+            if (isBotSelfMessage(msg, chatId, body)) continue;
+
+            const isGroup = isJidGroup(chatId);
+            if (!isGroup && msg.pushName && !msg.key?.fromMe) {
+                upsertKnownChat(chatId, msg.pushName, false);
+            }
+
+            console.log(`📨 [${isGroup ? 'Group' : 'DM'}] Chat ID: ${chatId}`);
+            enqueueForChat(chatId, () => handleIncomingMessage(msg, chatId, isGroup, body));
+        }
+    });
+}
+
+// Express web dashboard (QR login page + health/RAM endpoint)
 const app = express();
 
 app.get('/', (req, res) => {
@@ -625,7 +717,7 @@ app.get('/', (req, res) => {
             <html>
             <body style="display:flex; justify-content:center; align-items:center; height:100vh; font-family: sans-serif; background-color: #f0f2f5; margin: 0;">
                 <div style="text-align:center; padding: 40px; background: white; border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
-                    <h2 style="margin-top: 0; color: #128c7e;">WhatsApp Login</h2>
+                    <h2 style="margin-top: 0; color: #128c7e;">WhatsApp Login (Baileys)</h2>
                     <p style="color: #666; margin-bottom: 25px;">Scan this QR Code using the WhatsApp app<br/><b>(Settings > Linked Devices > Link a Device)</b></p>
                     <img src="https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(currentQR)}" alt="QR Code" style="border: 1px solid #ddd; padding: 10px; border-radius: 5px;" />
                     <p style="color: #888; margin-top: 25px; font-size: 14px;"><em>Code not scanning or expired? Just refresh this page!</em></p>
@@ -633,12 +725,30 @@ app.get('/', (req, res) => {
             </body>
             </html>
         `);
+    } else if (isConnected) {
+        const ramMB = Math.round(process.memoryUsage().rss / (1024 * 1024));
+        res.send(`WhatsApp AI Assistant (Baileys) is connected and running! (RAM: ${ramMB} MB)`);
     } else {
-        res.send('WhatsApp AI Assistant is awake and running!');
+        res.send('WhatsApp AI Assistant is connecting... Refresh in a few seconds for QR code if needed.');
     }
+});
+
+app.get('/health', (req, res) => {
+    res.json({
+        status: isConnected ? 'connected' : currentQR ? 'awaiting_qr' : 'connecting',
+        engine: 'baileys',
+        model: assistant.primaryModel,
+        memoryMB: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+        uptimeSeconds: Math.round(process.uptime())
+    });
 });
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, '0.0.0.0', () => {
-    console.log(`🌐 Express server is listening on port ${PORT} to keep the bot alive!`);
+    console.log(`🌐 Express server listening on port ${PORT}`);
+});
+
+startWhatsApp().catch((err) => {
+    console.error('❌ Fatal startup error:', err);
+    scheduleReconnect(5000);
 });

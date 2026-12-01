@@ -1,10 +1,12 @@
 node_modules
 .wwebjs_auth
 .wwebjs_cache
+baileys_auth
 session
 balance.json
 assistant_config.json
 chat_history.json
 memories.json
 ledgers.json
+recent_messages.json
 .env

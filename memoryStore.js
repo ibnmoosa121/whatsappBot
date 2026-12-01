@@ -9,6 +9,7 @@ class MemoryStore {
         this.historyFile = path.join(dataDir, 'chat_history.json');
         this.memoriesFile = path.join(dataDir, 'memories.json');
         this.ledgersFile = path.join(dataDir, 'ledgers.json');
+        this.recentMessagesFile = path.join(dataDir, 'recent_messages.json');
 
         fs.mkdirSync(dataDir, { recursive: true });
 
@@ -31,6 +32,12 @@ class MemoryStore {
         if (!this.ledgers || typeof this.ledgers !== 'object' || Array.isArray(this.ledgers)) {
             this.ledgers = {};
         }
+
+        this.recentMessages = this._loadJson(this.recentMessagesFile, {});
+        if (!this.recentMessages || typeof this.recentMessages !== 'object' || Array.isArray(this.recentMessages)) {
+            this.recentMessages = {};
+        }
+        this._recentSaveTimer = null;
 
         // Optional env-configured dedicated assistant chats (comma-separated chat IDs)
         this.envAssistantChats = new Set(
@@ -423,6 +430,51 @@ class MemoryStore {
         ledger.entries = [];
         this._saveJson(this.ledgersFile, this.ledgers);
         return { clearedCount, balance: 0, currency: ledger.currency };
+    }
+
+    // --- Rolling Raw Message Buffer (for Baileys read_chat_messages across restarts) ---
+
+    recordRecentMessage(chatId, { id = '', sender = 'Unknown', body = '', time = '' }) {
+        const text = String(body || '').trim();
+        if (!chatId || !text) return;
+
+        if (!this.recentMessages[chatId]) {
+            this.recentMessages[chatId] = [];
+        }
+        const list = this.recentMessages[chatId];
+
+        // Deduplicate by message ID if already stored (e.g. during history sync)
+        if (id && list.some((m) => m.id && m.id === id)) {
+            return;
+        }
+
+        list.push({
+            id: id || undefined,
+            sender: sender || 'Unknown',
+            body: text.slice(0, 1000),
+            time: time || new Date().toISOString()
+        });
+
+        const maxPerChat = parseInt(process.env.MAX_RECENT_RAW_MESSAGES || '35', 10);
+        if (list.length > maxPerChat) {
+            this.recentMessages[chatId] = list.slice(-maxPerChat);
+        }
+
+        // Debounce disk writes to avoid heavy I/O during initial history sync
+        if (!this._recentSaveTimer) {
+            this._recentSaveTimer = setTimeout(() => {
+                this._recentSaveTimer = null;
+                this._saveJson(this.recentMessagesFile, this.recentMessages);
+            }, 2000);
+            if (typeof this._recentSaveTimer.unref === 'function') {
+                this._recentSaveTimer.unref();
+            }
+        }
+    }
+
+    getRecentMessages(chatId, limit = 25) {
+        const list = this.recentMessages[chatId] || [];
+        return list.slice(-limit).map(({ sender, body, time }) => ({ sender, body, time }));
     }
 }
 
