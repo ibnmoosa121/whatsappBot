@@ -9,6 +9,8 @@ chat_history.json
 memories.json
 ledgers.json
 recent_messages.json
+away_config.json
+known_chats.json
 logs.*.json
 .env
 .git

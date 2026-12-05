@@ -10,6 +10,8 @@ class MemoryStore {
         this.memoriesFile = path.join(dataDir, 'memories.json');
         this.ledgersFile = path.join(dataDir, 'ledgers.json');
         this.recentMessagesFile = path.join(dataDir, 'recent_messages.json');
+        this.awayConfigFile = path.join(dataDir, 'away_config.json');
+        this.knownChatsFile = path.join(dataDir, 'known_chats.json');
 
         fs.mkdirSync(dataDir, { recursive: true });
 
@@ -38,6 +40,35 @@ class MemoryStore {
             this.recentMessages = {};
         }
         this._recentSaveTimer = null;
+
+        this.awayConfig = this._loadJson(this.awayConfigFile, null);
+        if (!this.awayConfig || typeof this.awayConfig !== 'object' || Array.isArray(this.awayConfig)) {
+            this.awayConfig = {
+                enabled: true,
+                defaultDelaySeconds: 120,
+                maxConsecutiveReplies: 3,
+                globalNote: '',
+                chats: {},
+                pendingNames: []
+            };
+        }
+        if (typeof this.awayConfig.enabled !== 'boolean') this.awayConfig.enabled = true;
+        if (!Number.isFinite(Number(this.awayConfig.defaultDelaySeconds))) this.awayConfig.defaultDelaySeconds = 120;
+        if (!Number.isFinite(Number(this.awayConfig.maxConsecutiveReplies))) this.awayConfig.maxConsecutiveReplies = 3;
+        if (typeof this.awayConfig.globalNote !== 'string') this.awayConfig.globalNote = '';
+        if (!this.awayConfig.chats || typeof this.awayConfig.chats !== 'object' || Array.isArray(this.awayConfig.chats)) {
+            this.awayConfig.chats = {};
+        }
+        if (!Array.isArray(this.awayConfig.pendingNames)) {
+            this.awayConfig.pendingNames = [];
+        }
+
+        this.knownChats = this._loadJson(this.knownChatsFile, {});
+        if (!this.knownChats || typeof this.knownChats !== 'object' || Array.isArray(this.knownChats)) {
+            this.knownChats = {};
+        }
+        this._knownChatsSaveTimer = null;
+        this._seedKnownChatsFromRecent();
 
         // Optional env-configured dedicated assistant chats (comma-separated chat IDs)
         this.envAssistantChats = new Set(
@@ -432,9 +463,12 @@ class MemoryStore {
         return { clearedCount, balance: 0, currency: ledger.currency };
     }
 
-    // --- Rolling Raw Message Buffer (for Baileys read_chat_messages across restarts) ---
+    // --- Rolling Raw Message Buffer (for Baileys read_chat_messages & per-chat Away style) ---
 
-    recordRecentMessage(chatId, { id = '', sender = 'Unknown', body = '', time = '' }) {
+    recordRecentMessage(
+        chatId,
+        { id = '', sender = 'Unknown', body = '', time = '', fromMe = false, isBot = false }
+    ) {
         const text = String(body || '').trim();
         if (!chatId || !text) return;
 
@@ -452,10 +486,12 @@ class MemoryStore {
             id: id || undefined,
             sender: sender || 'Unknown',
             body: text.slice(0, 1000),
-            time: time || new Date().toISOString()
+            time: time || new Date().toISOString(),
+            fromMe: Boolean(fromMe),
+            isBot: Boolean(isBot)
         });
 
-        const maxPerChat = parseInt(process.env.MAX_RECENT_RAW_MESSAGES || '35', 10);
+        const maxPerChat = parseInt(process.env.MAX_RECENT_RAW_MESSAGES || '40', 10);
         if (list.length > maxPerChat) {
             this.recentMessages[chatId] = list.slice(-maxPerChat);
         }
@@ -472,9 +508,381 @@ class MemoryStore {
         }
     }
 
-    getRecentMessages(chatId, limit = 25) {
-        const list = this.recentMessages[chatId] || [];
-        return list.slice(-limit).map(({ sender, body, time }) => ({ sender, body, time }));
+    getRecentMessages(chatId, limit = 25, altChatId = '') {
+        const primary = this.recentMessages[chatId] || [];
+        let combined = primary;
+
+        if (altChatId && altChatId !== chatId && Array.isArray(this.recentMessages[altChatId])) {
+            const seen = new Set(primary.map((m) => m.id || `${m.time}::${m.body}`));
+            const merged = [...primary];
+            for (const m of this.recentMessages[altChatId]) {
+                const key = m.id || `${m.time}::${m.body}`;
+                if (!seen.has(key)) {
+                    seen.add(key);
+                    merged.push(m);
+                }
+            }
+            merged.sort((a, b) => String(a.time || '').localeCompare(String(b.time || '')));
+            combined = merged;
+        }
+
+        return combined.slice(-limit).map((m) => ({
+            sender: m.sender,
+            body: m.body,
+            time: m.time,
+            fromMe: typeof m.fromMe === 'boolean' ? m.fromMe : m.sender === 'Owner',
+            isBot: Boolean(m.isBot)
+        }));
+    }
+
+    /**
+     * Extracts genuine human messages sent by the owner ONLY from the specified chat
+     * (never from other chats, and never AI/bot-generated replies or slash commands).
+     */
+    getOwnerStyleSamples(chatId, limit = 15, altChatId = '') {
+        const recent = this.getRecentMessages(chatId, 60, altChatId);
+        return recent
+            .filter((m) => {
+                if (!m.fromMe || m.isBot) return false;
+                const text = String(m.body || '').trim();
+                if (!text) return false;
+                if (/^\/(ai|calc|bot)\b/i.test(text)) return false;
+                return true;
+            })
+            .slice(-limit)
+            .map((m) => m.body);
+    }
+
+    // --- Persisted Contact & Chat Directory (survives restarts, links LID <-> Phone JIDs) ---
+
+    _scheduleKnownChatsSave() {
+        if (this._knownChatsSaveTimer) return;
+        this._knownChatsSaveTimer = setTimeout(() => {
+            this._knownChatsSaveTimer = null;
+            this._saveJson(this.knownChatsFile, this.knownChats);
+        }, 2000);
+        if (typeof this._knownChatsSaveTimer.unref === 'function') {
+            this._knownChatsSaveTimer.unref();
+        }
+    }
+
+    _seedKnownChatsFromRecent() {
+        let changed = false;
+        for (const [chatId, msgs] of Object.entries(this.recentMessages)) {
+            if (!chatId || chatId === 'status@broadcast') continue;
+            const isGroup = chatId.endsWith('@g.us');
+            const existing = this.knownChats[chatId];
+            if (isGroup) continue;
+            // Find the latest non-Owner sender name in this DM
+            let foundName = '';
+            for (let i = (msgs || []).length - 1; i >= 0; i--) {
+                const m = msgs[i];
+                const isOwner = typeof m.fromMe === 'boolean' ? m.fromMe : m.sender === 'Owner';
+                if (!isOwner && m.sender && m.sender !== 'Unknown' && m.sender !== 'Member' && m.sender !== chatId.split('@')[0]) {
+                    foundName = m.sender;
+                    break;
+                }
+            }
+            if (foundName && (!existing || !existing.name || existing.name === chatId.split('@')[0])) {
+                this.knownChats[chatId] = {
+                    chatId,
+                    name: existing?.name && existing.name !== chatId.split('@')[0] ? existing.name : foundName,
+                    notify: existing?.notify || foundName,
+                    altChatId: existing?.altChatId || '',
+                    isGroup: false
+                };
+                changed = true;
+            }
+        }
+        if (changed) {
+            this._saveJson(this.knownChatsFile, this.knownChats);
+        }
+    }
+
+    upsertKnownChat(chatId, { name = '', notify = '', altChatId = '', isGroup } = {}) {
+        if (!chatId || chatId === 'status@broadcast') return null;
+        const existing = this.knownChats[chatId] || {};
+        const fallbackId = chatId.split('@')[0];
+        const cleanName = String(name || '').trim();
+        const cleanNotify = String(notify || '').trim();
+        const cleanAlt = String(altChatId || '').trim();
+
+        const resolvedGroup =
+            typeof isGroup === 'boolean'
+                ? isGroup
+                : typeof existing.isGroup === 'boolean'
+                  ? existing.isGroup
+                  : chatId.endsWith('@g.us');
+
+        // Prefer saved address-book/group `name` over `notify` pushName, and never overwrite a real name with a bare numeric JID
+        let bestName = existing.name || '';
+        if (cleanName && cleanName !== fallbackId) {
+            bestName = cleanName;
+        } else if ((!bestName || bestName === fallbackId) && cleanNotify && cleanNotify !== fallbackId) {
+            bestName = cleanNotify;
+        } else if (!bestName) {
+            bestName = cleanName || cleanNotify || fallbackId;
+        }
+
+        const nextNotify = cleanNotify || existing.notify || '';
+        const nextAlt = cleanAlt && cleanAlt !== chatId ? cleanAlt : existing.altChatId || '';
+
+        const updated = {
+            chatId,
+            name: bestName,
+            notify: nextNotify,
+            altChatId: nextAlt,
+            isGroup: resolvedGroup
+        };
+
+        const changed =
+            existing.name !== updated.name ||
+            existing.notify !== updated.notify ||
+            existing.altChatId !== updated.altChatId ||
+            existing.isGroup !== updated.isGroup;
+
+        if (changed) {
+            this.knownChats[chatId] = updated;
+            // Also keep reciprocal link on altChatId if both exist
+            if (nextAlt && !resolvedGroup) {
+                const altExisting = this.knownChats[nextAlt] || {};
+                this.knownChats[nextAlt] = {
+                    chatId: nextAlt,
+                    name: altExisting.name && altExisting.name !== nextAlt.split('@')[0] ? altExisting.name : bestName,
+                    notify: altExisting.notify || nextNotify,
+                    altChatId: chatId,
+                    isGroup: false
+                };
+            }
+            this._scheduleKnownChatsSave();
+        }
+        return this.knownChats[chatId] || updated;
+    }
+
+    getKnownChat(chatId) {
+        return this.knownChats[chatId] || null;
+    }
+
+    getKnownChats() {
+        return Object.values(this.knownChats);
+    }
+
+    // --- Away Mode Auto-Reply (Strictly Opt-In Per Named Chat) ---
+
+    getAwayConfig() {
+        return {
+            enabled: Boolean(this.awayConfig.enabled),
+            defaultDelaySeconds: this.awayConfig.defaultDelaySeconds,
+            maxConsecutiveReplies: this.awayConfig.maxConsecutiveReplies,
+            globalNote: this.awayConfig.globalNote || '',
+            chats: Object.values(this.awayConfig.chats).map((c) => ({ ...c })),
+            pendingNames: this.awayConfig.pendingNames.map((p) => ({ ...p }))
+        };
+    }
+
+    setAwayGlobal({ enabled, defaultDelaySeconds, maxConsecutiveReplies, globalNote } = {}) {
+        if (typeof enabled === 'boolean') {
+            this.awayConfig.enabled = enabled;
+        }
+        if (defaultDelaySeconds !== undefined && defaultDelaySeconds !== null) {
+            const sec = Math.max(5, Math.min(parseInt(defaultDelaySeconds, 10) || 120, 1800));
+            this.awayConfig.defaultDelaySeconds = sec;
+        }
+        if (maxConsecutiveReplies !== undefined && maxConsecutiveReplies !== null) {
+            const cap = Math.max(1, Math.min(parseInt(maxConsecutiveReplies, 10) || 3, 10));
+            this.awayConfig.maxConsecutiveReplies = cap;
+        }
+        if (typeof globalNote === 'string') {
+            this.awayConfig.globalNote = globalNote.trim();
+        }
+        this._saveJson(this.awayConfigFile, this.awayConfig);
+        return this.getAwayConfig();
+    }
+
+    allowAwayChat({ chatId = '', altChatId = '', chatName = '', delaySeconds, instructions } = {}) {
+        const cleanId = String(chatId || '').trim();
+        const cleanAlt = String(altChatId || '').trim();
+        const cleanName = String(chatName || '').trim();
+
+        // If chatId isn't known yet, store a pending name rule so it auto-binds when that contact texts
+        if (!cleanId) {
+            if (!cleanName) throw new Error('Must provide a chat name or chat ID.');
+            const existingIdx = this.awayConfig.pendingNames.findIndex(
+                (p) => p.name.toLowerCase() === cleanName.toLowerCase()
+            );
+            const entry = {
+                name: cleanName,
+                delaySeconds:
+                    delaySeconds !== undefined && delaySeconds !== null
+                        ? Math.max(5, Math.min(parseInt(delaySeconds, 10) || this.awayConfig.defaultDelaySeconds, 1800))
+                        : null,
+                instructions: typeof instructions === 'string' ? instructions.trim() : '',
+                createdAt: new Date().toISOString()
+            };
+            if (existingIdx >= 0) {
+                const prev = this.awayConfig.pendingNames[existingIdx];
+                this.awayConfig.pendingNames[existingIdx] = {
+                    ...prev,
+                    delaySeconds: entry.delaySeconds !== null ? entry.delaySeconds : prev.delaySeconds,
+                    instructions: instructions !== undefined ? entry.instructions : prev.instructions
+                };
+            } else {
+                this.awayConfig.pendingNames.push(entry);
+            }
+            this._saveJson(this.awayConfigFile, this.awayConfig);
+            return { pending: true, rule: existingIdx >= 0 ? this.awayConfig.pendingNames[existingIdx] : entry };
+        }
+
+        // Check if already stored under altChatId so we don't duplicate
+        const existingKey =
+            this.awayConfig.chats[cleanId]
+                ? cleanId
+                : cleanAlt && this.awayConfig.chats[cleanAlt]
+                  ? cleanAlt
+                  : cleanId;
+
+        const prev = this.awayConfig.chats[existingKey] || {};
+        const parsedDelay =
+            delaySeconds !== undefined && delaySeconds !== null
+                ? Math.max(5, Math.min(parseInt(delaySeconds, 10) || this.awayConfig.defaultDelaySeconds, 1800))
+                : prev.delaySeconds ?? null;
+
+        this.awayConfig.chats[existingKey] = {
+            chatId: existingKey,
+            altChatId: cleanAlt && cleanAlt !== existingKey ? cleanAlt : prev.altChatId || '',
+            chatName: cleanName || prev.chatName || existingKey,
+            enabled: true,
+            delaySeconds: parsedDelay,
+            instructions: typeof instructions === 'string' ? instructions.trim() : prev.instructions || '',
+            consecutiveReplies: 0,
+            lastAutoReplyAt: prev.lastAutoReplyAt || null,
+            totalAutoReplies: prev.totalAutoReplies || 0,
+            updatedAt: new Date().toISOString()
+        };
+
+        // Remove any matching pendingName now that it's resolved
+        if (cleanName) {
+            this.awayConfig.pendingNames = this.awayConfig.pendingNames.filter(
+                (p) => p.name.toLowerCase() !== cleanName.toLowerCase()
+            );
+        }
+
+        this._saveJson(this.awayConfigFile, this.awayConfig);
+        return { pending: false, rule: { ...this.awayConfig.chats[existingKey] } };
+    }
+
+    removeAwayChat(chatIdOrName) {
+        const raw = String(chatIdOrName || '').trim();
+        if (!raw) return { removed: [] };
+        const needle = raw.toLowerCase();
+        const removed = [];
+
+        for (const [key, rule] of Object.entries(this.awayConfig.chats)) {
+            if (
+                key.toLowerCase() === needle ||
+                (rule.altChatId && rule.altChatId.toLowerCase() === needle) ||
+                (rule.chatName && rule.chatName.toLowerCase() === needle) ||
+                (rule.chatName && rule.chatName.toLowerCase().includes(needle))
+            ) {
+                removed.push(rule.chatName || key);
+                delete this.awayConfig.chats[key];
+            }
+        }
+
+        const beforePending = this.awayConfig.pendingNames.length;
+        this.awayConfig.pendingNames = this.awayConfig.pendingNames.filter((p) => {
+            const hit = p.name.toLowerCase() === needle || p.name.toLowerCase().includes(needle);
+            if (hit) removed.push(`${p.name} (pending)`);
+            return !hit;
+        });
+
+        if (removed.length > 0 || beforePending !== this.awayConfig.pendingNames.length) {
+            this._saveJson(this.awayConfigFile, this.awayConfig);
+        }
+        return { removed };
+    }
+
+    findAwayRuleForIncoming({ chatId = '', altChatId = '', chatName = '', senderName = '' } = {}) {
+        if (!this.awayConfig.enabled) return null;
+
+        // 1. Direct match by chatId or altChatId
+        if (chatId && this.awayConfig.chats[chatId]?.enabled) {
+            const rule = this.awayConfig.chats[chatId];
+            if (altChatId && altChatId !== chatId && !rule.altChatId) {
+                rule.altChatId = altChatId;
+                this._saveJson(this.awayConfigFile, this.awayConfig);
+            }
+            return rule;
+        }
+        if (altChatId && this.awayConfig.chats[altChatId]?.enabled) {
+            return this.awayConfig.chats[altChatId];
+        }
+        for (const rule of Object.values(this.awayConfig.chats)) {
+            if (!rule.enabled) continue;
+            if (rule.altChatId && (rule.altChatId === chatId || (altChatId && rule.altChatId === altChatId))) {
+                return rule;
+            }
+        }
+
+        // 2. Check pendingNames (strict exact or full-word match) and bind automatically once matched
+        const candidates = [chatName, senderName]
+            .map((s) => String(s || '').trim().toLowerCase())
+            .filter(Boolean);
+
+        if (candidates.length > 0 && this.awayConfig.pendingNames.length > 0) {
+            const matchIdx = this.awayConfig.pendingNames.findIndex((p) => {
+                const target = p.name.toLowerCase();
+                return candidates.some((c) => c === target || c.includes(target) || target.includes(c));
+            });
+
+            if (matchIdx >= 0) {
+                const pending = this.awayConfig.pendingNames.splice(matchIdx, 1)[0];
+                const bound = this.allowAwayChat({
+                    chatId,
+                    altChatId,
+                    chatName: chatName || senderName || pending.name,
+                    delaySeconds: pending.delaySeconds,
+                    instructions: pending.instructions
+                });
+                return bound.rule;
+            }
+        }
+
+        return null;
+    }
+
+    recordAwayAutoReply(chatId, altChatId = '') {
+        const key = this._findAwayRuleKey(chatId, altChatId);
+        if (!key) return null;
+        const rule = this.awayConfig.chats[key];
+        rule.consecutiveReplies = (rule.consecutiveReplies || 0) + 1;
+        rule.totalAutoReplies = (rule.totalAutoReplies || 0) + 1;
+        rule.lastAutoReplyAt = new Date().toISOString();
+        this._saveJson(this.awayConfigFile, this.awayConfig);
+        return rule;
+    }
+
+    resetAwayConsecutive(chatId, altChatId = '') {
+        const key = this._findAwayRuleKey(chatId, altChatId);
+        if (!key) return false;
+        const rule = this.awayConfig.chats[key];
+        if (rule.consecutiveReplies > 0) {
+            rule.consecutiveReplies = 0;
+            this._saveJson(this.awayConfigFile, this.awayConfig);
+            return true;
+        }
+        return false;
+    }
+
+    _findAwayRuleKey(chatId, altChatId = '') {
+        if (chatId && this.awayConfig.chats[chatId]) return chatId;
+        if (altChatId && this.awayConfig.chats[altChatId]) return altChatId;
+        for (const [k, rule] of Object.entries(this.awayConfig.chats)) {
+            if (rule.altChatId && (rule.altChatId === chatId || (altChatId && rule.altChatId === altChatId))) {
+                return k;
+            }
+        }
+        return null;
     }
 }
 

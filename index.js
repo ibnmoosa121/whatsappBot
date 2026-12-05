@@ -28,9 +28,10 @@ const sentBotMessageIds = new Set();
 const recentBotBodies = new Map(); // `${chatId}::${body}` -> expiresAtMs
 const chatQueues = new Map(); // Serialize replies per chatId
 const lastCalcResults = new Map(); // chatId -> last numeric /calc result for chaining
+const pendingAwayTimers = new Map(); // canonicalRuleKey -> { timer, chatId, altChatId, chatName, senderName, messages: [] }
+const awayPauseNotified = new Set(); // canonicalRuleKey -> already notified Boss Chat about cap pause
 
-// Chat directory cache (groups + known DM names)
-const knownChats = new Map(); // chatId -> { chatId, name, isGroup }
+// Group sync throttle
 let groupSyncTs = 0;
 
 function rememberOutgoingBody(chatId, text) {
@@ -97,11 +98,13 @@ function splitMessage(text, maxLen = 4000) {
 async function sendBotMessage(chatId, text) {
     if (!sock) throw new Error('WhatsApp socket not connected yet.');
     const chunks = splitMessage(text);
+    const sentIds = [];
     for (const chunk of chunks) {
         rememberOutgoingBody(chatId, chunk);
         const sent = await sock.sendMessage(chatId, { text: chunk });
         const sentId = sent?.key?.id;
         if (sentId) {
+            sentIds.push(sentId);
             sentBotMessageIds.add(sentId);
             if (sentBotMessageIds.size > 500) {
                 const first = sentBotMessageIds.values().next().value;
@@ -109,24 +112,39 @@ async function sendBotMessage(chatId, text) {
             }
         }
     }
+    return sentIds;
 }
 
-function upsertKnownChat(chatId, name, isGroup) {
+function upsertKnownChat(chatId, name, isGroup, extra = {}) {
     if (!chatId || chatId === 'status@broadcast') return;
-    const existing = knownChats.get(chatId);
-    const cleanedName = String(name || '').trim();
-    knownChats.set(chatId, {
-        chatId,
-        name: cleanedName || existing?.name || chatId.split('@')[0],
+    store.upsertKnownChat(chatId, {
+        name: name || '',
+        notify: extra.notify || '',
+        altChatId: extra.altChatId || '',
         isGroup: typeof isGroup === 'boolean' ? isGroup : chatId.endsWith('@g.us')
     });
 }
 
+function getAllKnownChatsDeduped() {
+    const raw = store.getKnownChats();
+    const seen = new Set();
+    const deduped = [];
+
+    for (const c of raw) {
+        if (!c || !c.chatId) continue;
+        if (seen.has(c.chatId)) continue;
+        seen.add(c.chatId);
+        if (c.altChatId) seen.add(c.altChatId);
+        deduped.push(c);
+    }
+    return deduped;
+}
+
 async function syncGroupDirectory(forceRefresh = false) {
     const now = Date.now();
-    if (!sock || !isConnected) return Array.from(knownChats.values());
+    if (!sock || !isConnected) return getAllKnownChatsDeduped();
     if (!forceRefresh && now - groupSyncTs < 60000 && groupSyncTs > 0) {
-        return Array.from(knownChats.values());
+        return getAllKnownChatsDeduped();
     }
     try {
         const groups = await Promise.race([
@@ -140,11 +158,11 @@ async function syncGroupDirectory(forceRefresh = false) {
     } catch (err) {
         console.warn('⚠️ Failed to sync group directory:', err.message);
     }
-    return Array.from(knownChats.values());
+    return getAllKnownChatsDeduped();
 }
 
 async function getChatName(chatId, isGroup) {
-    const cached = knownChats.get(chatId);
+    const cached = store.getKnownChat(chatId);
     if (cached && cached.name && cached.name !== chatId.split('@')[0]) {
         return cached.name;
     }
@@ -179,12 +197,20 @@ function createChatController({ currentChatId, currentChatName, canManageOtherCh
             const q = String(query || '').trim().toLowerCase();
             const filtered = dir
                 .filter((c) => !groupsOnly || c.isGroup)
-                .filter((c) => !q || c.name.toLowerCase().includes(q))
+                .filter((c) => {
+                    if (!q) return true;
+                    return (
+                        (c.name && c.name.toLowerCase().includes(q)) ||
+                        (c.notify && c.notify.toLowerCase().includes(q)) ||
+                        c.chatId.toLowerCase().includes(q)
+                    );
+                })
                 .slice(0, 30)
                 .map((c) => {
                     const l = store.getLedger(c.chatId);
                     return {
                         name: c.name,
+                        notify: c.notify || '',
                         chatId: c.chatId,
                         isGroup: c.isGroup,
                         ledgerEnabled: Boolean(l.enabled),
@@ -196,8 +222,11 @@ function createChatController({ currentChatId, currentChatName, canManageOtherCh
             return { count: filtered.length, chats: filtered };
         },
 
-        async resolveChat(target) {
+        async resolveChat(target, options = {}) {
             const raw = String(target || '').trim();
+            const preferDM = Boolean(options.preferDM);
+            const allowPhone = Boolean(options.allowPhone);
+
             if (!raw || raw === currentChatId || raw.toLowerCase() === 'this' || raw.toLowerCase() === 'here') {
                 return { chatId: currentChatId, name: currentChatName || currentChatId };
             }
@@ -209,8 +238,28 @@ function createChatController({ currentChatId, currentChatName, canManageOtherCh
             // Direct WhatsApp JID
             if (/@(g\.us|s\.whatsapp\.net|lid|c\.us)$/i.test(raw)) {
                 const dir = await syncGroupDirectory();
-                const hit = dir.find((c) => c.chatId === raw);
-                return { chatId: raw, name: hit ? hit.name : raw };
+                const hit = dir.find((c) => c.chatId === raw || c.altChatId === raw);
+                return {
+                    chatId: raw,
+                    altChatId: hit?.altChatId || '',
+                    name: hit ? hit.name : raw,
+                    isGroup: raw.endsWith('@g.us')
+                };
+            }
+
+            // Optional direct phone number resolution (e.g. "+91 98765 43210")
+            if (allowPhone && /^\+?[\d\s\-()]{8,20}$/.test(raw)) {
+                const digits = raw.replace(/\D/g, '');
+                if (digits.length >= 8 && digits.length <= 15) {
+                    const jid = `${digits}@s.whatsapp.net`;
+                    const existing = store.getKnownChat(jid);
+                    return {
+                        chatId: jid,
+                        altChatId: existing?.altChatId || '',
+                        name: existing?.name || `+${digits}`,
+                        isGroup: false
+                    };
+                }
             }
 
             const needle = raw.toLowerCase();
@@ -220,19 +269,38 @@ function createChatController({ currentChatId, currentChatName, canManageOtherCh
                 if (!knownById.has(l.chatId)) {
                     knownById.set(l.chatId, {
                         chatId: l.chatId,
+                        altChatId: '',
                         name: l.chatName || l.chatId,
+                        notify: '',
                         isGroup: l.chatId.endsWith('@g.us')
                     });
                 }
             }
             const allChats = Array.from(knownById.values());
 
-            // 1. Exact case-insensitive match (prefer group)
-            const exact = allChats.filter((c) => c.name.toLowerCase() === needle);
+            const pickPreferred = (matches) => {
+                if (matches.length <= 1) return matches[0] || null;
+                const preferred = preferDM
+                    ? matches.filter((c) => !c.isGroup)
+                    : matches.filter((c) => c.isGroup);
+                if (preferred.length === 1) return preferred[0];
+                return null;
+            };
+
+            const isExactMatch = (c) =>
+                (c.name && c.name.toLowerCase() === needle) ||
+                (c.notify && c.notify.toLowerCase() === needle);
+
+            const isPartialMatch = (c) =>
+                (c.name && c.name.toLowerCase().includes(needle)) ||
+                (c.notify && c.notify.toLowerCase().includes(needle));
+
+            // 1. Exact case-insensitive match
+            const exact = allChats.filter(isExactMatch);
             if (exact.length === 1) return exact[0];
             if (exact.length > 1) {
-                const exactGroups = exact.filter((c) => c.isGroup);
-                if (exactGroups.length === 1) return exactGroups[0];
+                const single = pickPreferred(exact);
+                if (single) return single;
                 return {
                     ambiguous: true,
                     message: `Multiple chats named "${raw}" found. Ask the user to clarify.`,
@@ -240,33 +308,37 @@ function createChatController({ currentChatId, currentChatName, canManageOtherCh
                 };
             }
 
-            // 2. Substring match (prefer unique group match)
-            const partial = allChats.filter((c) => c.name.toLowerCase().includes(needle));
+            // 2. Substring match
+            const partial = allChats.filter(isPartialMatch);
             if (partial.length === 1) return partial[0];
             if (partial.length > 1) {
-                const partialGroups = partial.filter((c) => c.isGroup);
-                if (partialGroups.length === 1) return partialGroups[0];
+                const single = pickPreferred(partial);
+                if (single) return single;
+                const preferredList = preferDM
+                    ? partial.filter((c) => !c.isGroup)
+                    : partial.filter((c) => c.isGroup);
                 return {
                     ambiguous: true,
                     message: `Multiple chats matched "${raw}". Ask the user which one they mean.`,
-                    matches: (partialGroups.length > 0 ? partialGroups : partial)
+                    matches: (preferredList.length > 0 ? preferredList : partial)
                         .slice(0, 10)
                         .map((c) => ({ name: c.name, chatId: c.chatId, isGroup: c.isGroup }))
                 };
             }
 
-            const availableGroups = allChats
-                .filter((c) => c.isGroup)
+            const availableChats = allChats
+                .filter((c) => (preferDM ? !c.isGroup : c.isGroup))
                 .slice(0, 15)
                 .map((c) => c.name);
             return {
-                error: `No chat or group found matching "${raw}".`,
-                availableGroups
+                error: `No chat or contact found matching "${raw}".`,
+                availableChats
             };
         },
 
         async fetchRecentMessages(targetChatId, limit = 25) {
-            return store.getRecentMessages(targetChatId, limit);
+            const known = store.getKnownChat(targetChatId);
+            return store.getRecentMessages(targetChatId, limit, known?.altChatId || '');
         }
     };
 }
@@ -331,21 +403,209 @@ function formatBotStatusMessage(chatId) {
     const isBossChat = store.isAssistantChat(chatId);
     const ledger = store.getLedger(chatId);
     const activeLedgers = store.getEnabledLedgerChats().length;
+    const awayCfg = store.getAwayConfig();
+    const awayAllowedCount =
+        awayCfg.chats.filter((c) => c.enabled).length + awayCfg.pendingNames.length;
     const ramMB = Math.round(process.memoryUsage().rss / (1024 * 1024));
 
     return (
-        `🤖 *WhatsApp AI Assistant & Accountant*\n\n` +
+        `🤖 *WhatsApp AI Assistant & Accountant* _(Owner-Only)_\n\n` +
         `*Only 3 Commands to Remember:*\n` +
-        `• */ai <anything>* — Talk to your AI anywhere _(not even needed inside your Boss Chat!)_\n` +
-        `• */calc <math>* — Instant exact calculator (e.g. \`/calc 55648 + 55645\`, \`/calc 100000 / 3.82 + 100\`, chain with \`/calc + 100\`)\n` +
-        `• */bot on* / */bot off* — Set or unset this chat as your private always-on *Boss Chat*\n\n` +
-        `*Everything Else Works in Plain English:*\n` +
-        `• _"Remember that..." / "What do you remember about me?" / "Forget..."_\n` +
-        `• _"Be the accountant for SBT group in SAR, track quietly without replying"_\n` +
-        `• _"Check recent messages in SBT and give me the balance"_\n` +
-        `• _"Undo the last entry in SBT" / "Reset this chat"_\n\n` +
+        `• */ai <anything>* — Talk to your AI anywhere _(not needed inside your Boss Chat)_\n` +
+        `• */calc <math>* — Instant exact calculator (e.g. \`/calc 100000 / 3.82 + 100\`, chain with \`/calc + 100\`)\n` +
+        `• */bot on* / */bot off* — Set or unset this chat as your private *Boss Chat*\n\n` +
+        `*Plain English in Boss Chat:*\n` +
+        `• _"Allow auto-reply for Ali when I'm away"_ / _"Stop auto-reply for Ali"_\n` +
+        `• _"Pause away mode"_ / _"Set away wait time to 1 minute"_\n` +
+        `• _"Be the accountant for SBT group in SAR, track quietly"_\n` +
+        `• _"Remember that..." / "Reset this chat"_\n\n` +
         `_This chat:_ Boss Chat *${isBossChat ? 'ON' : 'OFF'}* | Auto-Ledger *${ledger.enabled ? (ledger.autoReply ? 'ON' : 'SILENT') : 'OFF'}*\n` +
-        `_Tracked groups:_ *${activeLedgers}* | _Memories:_ *${store.getMemories().length}* | _RAM:_ *${ramMB} MB*`
+        `_Away Mode:_ *${awayCfg.enabled ? 'ON' : 'PAUSED'}* (${awayAllowedCount} allowed, wait ${awayCfg.defaultDelaySeconds}s)\n` +
+        `_Ledgers:_ *${activeLedgers}* | _Memories:_ *${store.getMemories().length}* | _RAM:_ *${ramMB} MB*`
+    );
+}
+
+// Local 0-token filter so simple acknowledgments / pure emojis never trigger Away AI calls
+function isTrivialNoReplyMessage(body) {
+    const cleaned = String(body || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[!.,?~…]+/g, '')
+        .trim();
+    if (!cleaned) return true;
+    // Pure emoji / symbols (no letters or digits)
+    if (!/[\p{L}\p{N}]/u.test(cleaned)) return true;
+    // Common short acknowledgments that do not need a reply
+    if (
+        /^(ok+|okay+|kk+|k|hmm+|hm+|yep|yup|yeah|yea|ya|yes|no|nah|nope|haan+|ha+|ji|accha+|acha+|alright|cool|nice|great|super|awesome|thanks+|thank you|thx|ty|tq|shukriya|jazakallah|bye+|goodbye|goodnight|gn|noted|done|fine|sure|got it|np|no problem|welcome|you're welcome|yw)$/i.test(
+            cleaned
+        )
+    ) {
+        return true;
+    }
+    return false;
+}
+
+async function notifyBossChats(text, excludeChatId = '') {
+    const bossChats = store.getAssistantChats().filter((id) => id && id !== excludeChatId);
+    for (const bossId of bossChats) {
+        try {
+            await sendBotMessage(bossId, text);
+        } catch (err) {
+            console.warn(`⚠️ Failed to notify Boss Chat ${bossId}:`, err.message);
+        }
+    }
+}
+
+function cancelPendingAwayReply(chatId, altChatId = '') {
+    const keysToCheck = new Set([chatId, altChatId].filter(Boolean));
+    for (const [key, pending] of pendingAwayTimers.entries()) {
+        if (
+            keysToCheck.has(key) ||
+            keysToCheck.has(pending.chatId) ||
+            (pending.altChatId && keysToCheck.has(pending.altChatId))
+        ) {
+            clearTimeout(pending.timer);
+            pendingAwayTimers.delete(key);
+            console.log(`✋ Cancelled pending Away reply for ${pending.chatName || key} (owner replied).`);
+        }
+    }
+    for (const k of keysToCheck) {
+        awayPauseNotified.delete(k);
+    }
+}
+
+async function maybeScheduleAwayReply(msg, chatId, altChatId, isGroup, body) {
+    if (!assistant.isConfigured()) return;
+    if (store.isAssistantChat(chatId)) return;
+
+    const senderName = getSenderName(msg);
+    const chatName = await getChatName(chatId, isGroup);
+    const rule = store.findAwayRuleForIncoming({
+        chatId,
+        altChatId,
+        chatName,
+        senderName
+    });
+    if (!rule) return;
+
+    const awayCfg = store.getAwayConfig();
+    const ruleKey = rule.chatId;
+
+    // Enforce consecutive auto-reply safety cap so it can never loop
+    if ((rule.consecutiveReplies || 0) >= awayCfg.maxConsecutiveReplies) {
+        if (!awayPauseNotified.has(ruleKey)) {
+            awayPauseNotified.add(ruleKey);
+            await notifyBossChats(
+                `⏸️ *Away Auto-Reply paused for ${rule.chatName || chatName}*\n` +
+                    `Reached ${awayCfg.maxConsecutiveReplies} replies without you stepping in. Reply to them manually to reset.`,
+                chatId
+            );
+        }
+        return;
+    }
+
+    const existing = pendingAwayTimers.get(ruleKey);
+
+    // 0-token skip for trivial messages if there isn't already a real pending message waiting
+    if (!existing && isTrivialNoReplyMessage(body)) {
+        console.log(`🌙 Away skipped trivial message in ${rule.chatName || chatName} (0 tokens).`);
+        return;
+    }
+
+    const delaySec = rule.delaySeconds || awayCfg.defaultDelaySeconds || 120;
+    const entry = existing || {
+        timer: null,
+        chatId,
+        altChatId: altChatId || rule.altChatId || '',
+        chatName: rule.chatName || chatName,
+        senderName,
+        messages: []
+    };
+
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.chatId = chatId; // Reply on the exact JID the contact just messaged from
+    if (altChatId) entry.altChatId = altChatId;
+    entry.senderName = senderName;
+    entry.messages.push(body);
+    if (entry.messages.length > 8) {
+        entry.messages = entry.messages.slice(-8);
+    }
+
+    entry.timer = setTimeout(() => {
+        const snapshot = pendingAwayTimers.get(ruleKey);
+        if (!snapshot) return;
+        pendingAwayTimers.delete(ruleKey);
+
+        enqueueForChat(snapshot.chatId, async () => {
+            // Re-verify Away Mode & rule are still active right before calling Groq
+            const liveCfg = store.getAwayConfig();
+            if (!liveCfg.enabled) return;
+            const liveRule = store.findAwayRuleForIncoming({
+                chatId: snapshot.chatId,
+                altChatId: snapshot.altChatId,
+                chatName: snapshot.chatName,
+                senderName: snapshot.senderName
+            });
+            if (!liveRule) return;
+            if ((liveRule.consecutiveReplies || 0) >= liveCfg.maxConsecutiveReplies) return;
+
+            try {
+                const res = await assistant.generateAwayReply({
+                    chatId: snapshot.chatId,
+                    altChatId: snapshot.altChatId || liveRule.altChatId || '',
+                    chatName: liveRule.chatName || snapshot.chatName,
+                    senderName: snapshot.senderName,
+                    pendingMessages: snapshot.messages,
+                    rule: liveRule,
+                    globalNote: liveCfg.globalNote || ''
+                });
+
+                if (!res.shouldReply || !res.reply) {
+                    console.log(`🌙 Away decided NO_REPLY for ${liveRule.chatName || snapshot.chatName}`);
+                    return;
+                }
+
+                // Brief typing presence for a natural human cadence
+                await setTyping(snapshot.chatId, true);
+                await new Promise((r) => setTimeout(r, 1200));
+                const sentIds = await sendBotMessage(snapshot.chatId, res.reply);
+                await setTyping(snapshot.chatId, false);
+
+                // Record in recent thread (marked isBot: true so style profiling ignores it,
+                // while deduplicated by ID if Baileys also echoes it in messages.upsert)
+                store.recordRecentMessage(snapshot.chatId, {
+                    id: sentIds[0] || '',
+                    sender: 'Owner',
+                    body: res.reply,
+                    time: new Date().toISOString(),
+                    fromMe: true,
+                    isBot: true
+                });
+
+                store.recordAwayAutoReply(snapshot.chatId, snapshot.altChatId);
+                console.log(
+                    `🌙 Away replied to ${liveRule.chatName || snapshot.chatName} using ${res.model} (${res.reply.length} chars${res.urgent ? ', URGENT' : ''})`
+                );
+
+                const header = res.urgent
+                    ? `🚨 *Urgent Away Reply → ${liveRule.chatName || snapshot.chatName}*`
+                    : `🌙 *Away Reply → ${liveRule.chatName || snapshot.chatName}*`;
+                const theirText = snapshot.messages.join(' | ').slice(0, 220);
+                await notifyBossChats(
+                    `${header}\n_They said:_ ${theirText}\n_I replied:_ ${res.reply}`,
+                    snapshot.chatId
+                );
+            } catch (err) {
+                console.error(`❌ Away auto-reply error (${snapshot.chatName}):`, err.message);
+                await setTyping(snapshot.chatId, false);
+            }
+        });
+    }, delaySec * 1000);
+
+    pendingAwayTimers.set(ruleKey, entry);
+    console.log(
+        `⏳ Scheduled Away reply for ${entry.chatName} in ${delaySec}s (${entry.messages.length} batched msg(s)).`
     );
 }
 
@@ -428,80 +688,97 @@ async function handlePassiveAccountant(msg, chatId, isGroup, body) {
 }
 
 async function handleIncomingMessage(msg, chatId, isGroup, body) {
-    // Only 3 commands: /ai, /calc, /bot
-    const cmdMatch = body.match(/^\/(ai|calc|bot)(?:\s+([\s\S]+))?$/i);
+    const isOwner = Boolean(msg.key?.fromMe);
+    const altChatId = msg?.key?.remoteJidAlt || '';
 
-    if (cmdMatch) {
-        const cmd = cmdMatch[1].toLowerCase();
-        const arg = (cmdMatch[2] || '').trim();
+    // If YOU manually sent a message in this chat, you're clearly around:
+    // cancel any pending Away auto-reply and reset consecutive reply cap.
+    if (isOwner) {
+        cancelPendingAwayReply(chatId, altChatId);
+        store.resetAwayConsecutive(chatId, altChatId);
+    }
 
-        if (cmd === 'bot') {
-            const sub = arg.toLowerCase();
-            if (sub === 'on') {
-                const added = store.addAssistantChat(chatId);
-                await sendBotMessage(
-                    chatId,
-                    added
-                        ? '✅ *Boss Chat mode ON!*\nJust talk to me naturally here (no `/ai` needed) — you can chat, do math, manage memories, and control ledgers for any of your other groups by name.\nSend `/bot off` anytime to disable.'
-                        : 'ℹ️ This chat is already set as your always-on Boss Chat.'
-                );
+    // Strict Owner-Only Lock: ONLY you can invoke /ai, /calc, /bot, or Boss Chat
+    if (isOwner) {
+        const cmdMatch = body.match(/^\/(ai|calc|bot)(?:\s+([\s\S]+))?$/i);
+
+        if (cmdMatch) {
+            const cmd = cmdMatch[1].toLowerCase();
+            const arg = (cmdMatch[2] || '').trim();
+
+            if (cmd === 'bot') {
+                const sub = arg.toLowerCase();
+                if (sub === 'on') {
+                    const added = store.addAssistantChat(chatId);
+                    await sendBotMessage(
+                        chatId,
+                        added
+                            ? '✅ *Boss Chat mode ON!*\nJust talk to me naturally here (no `/ai` needed) — you can chat, do math, manage memories, configure Away Auto-Reply for specific contacts, and control group ledgers.\nSend `/bot off` anytime to disable.'
+                            : 'ℹ️ This chat is already set as your always-on Boss Chat.'
+                    );
+                    return;
+                }
+                if (sub === 'off') {
+                    const removed = store.removeAssistantChat(chatId);
+                    const stillInEnv = store.isAssistantChat(chatId);
+                    await sendBotMessage(
+                        chatId,
+                        stillInEnv
+                            ? 'ℹ️ This chat is still enabled via the `ASSISTANT_CHATS` environment variable.'
+                            : removed
+                              ? '✅ *Boss Chat mode OFF.* You can still reach me anywhere using `/ai <message>`.'
+                              : 'ℹ️ Boss Chat mode was not active here.'
+                    );
+                    return;
+                }
+                await sendBotMessage(chatId, formatBotStatusMessage(chatId));
                 return;
             }
-            if (sub === 'off') {
-                const removed = store.removeAssistantChat(chatId);
-                const stillInEnv = store.isAssistantChat(chatId);
-                await sendBotMessage(
-                    chatId,
-                    stillInEnv
-                        ? 'ℹ️ This chat is still enabled via the `ASSISTANT_CHATS` environment variable.'
-                        : removed
-                          ? '✅ *Boss Chat mode OFF.* You can still reach me anywhere using `/ai <message>`.'
-                          : 'ℹ️ Boss Chat mode was not active here.'
-                );
+
+            if (cmd === 'calc') {
+                if (!arg) {
+                    await sendBotMessage(
+                        chatId,
+                        '🧮 *Examples:*\n• `/calc 55648 + 55645`\n• `/calc 100000 / 3.82 + 100`\n• `/calc + 100` _(chains onto previous result)_'
+                    );
+                    return;
+                }
+                try {
+                    const prev = lastCalcResults.has(chatId) ? lastCalcResults.get(chatId) : null;
+                    const result = calculateInput(arg, prev);
+                    lastCalcResults.set(chatId, result.rounded2);
+                    await sendBotMessage(chatId, formatCalcReply(result));
+                } catch (err) {
+                    await sendBotMessage(chatId, `⚠️ Couldn't calculate that: ${err.message}`);
+                }
                 return;
             }
-            await sendBotMessage(chatId, formatBotStatusMessage(chatId));
-            return;
+
+            if (cmd === 'ai') {
+                if (!arg) {
+                    await sendBotMessage(chatId, 'Usage: `/ai <anything you want me to do or answer>`');
+                    return;
+                }
+                await handleAIRequest(msg, chatId, isGroup, arg);
+                return;
+            }
         }
 
-        if (cmd === 'calc') {
-            if (!arg) {
-                await sendBotMessage(
-                    chatId,
-                    '🧮 *Examples:*\n• `/calc 55648 + 55645`\n• `/calc 100000 / 3.82 + 100`\n• `/calc + 100` _(chains onto previous result)_'
-                );
-                return;
-            }
-            try {
-                const prev = lastCalcResults.has(chatId) ? lastCalcResults.get(chatId) : null;
-                const result = calculateInput(arg, prev);
-                lastCalcResults.set(chatId, result.rounded2);
-                await sendBotMessage(chatId, formatCalcReply(result));
-            } catch (err) {
-                await sendBotMessage(chatId, `⚠️ Couldn't calculate that: ${err.message}`);
-            }
-            return;
-        }
-
-        if (cmd === 'ai') {
-            if (!arg) {
-                await sendBotMessage(chatId, 'Usage: `/ai <anything you want me to do or answer>`');
-                return;
-            }
-            await handleAIRequest(msg, chatId, isGroup, arg);
+        // Inside your private Boss Chat, every regular message from YOU goes directly to the AI
+        if (store.isAssistantChat(chatId)) {
+            await handleAIRequest(msg, chatId, isGroup, body);
             return;
         }
     }
 
-    // Inside your private Boss Chat, every regular message goes directly to the AI
-    if (store.isAssistantChat(chatId)) {
-        await handleAIRequest(msg, chatId, isGroup, body);
-        return;
-    }
-
-    // In groups with Auto-Accountant enabled, watch for +/- transactions & calculations
+    // In groups with Auto-Accountant enabled, watch +/- transactions from all members
     if (store.isLedgerEnabled(chatId)) {
         await handlePassiveAccountant(msg, chatId, isGroup, body);
+    }
+
+    // For incoming messages from others in explicitly allowed Away chats, schedule auto-reply
+    if (!isOwner) {
+        await maybeScheduleAwayReply(msg, chatId, altChatId, isGroup, body);
     }
 }
 
@@ -631,10 +908,38 @@ async function startWhatsApp() {
         }
     });
 
-    // Keep chat/group directory updated passively
+    // Keep chat, contact, and group directory updated passively & persisted on disk
+    const ingestContacts = (contacts) => {
+        for (const c of contacts || []) {
+            if (!c?.id || c.id === 'status@broadcast') continue;
+            const isGrp = c.id.endsWith('@g.us');
+            const alt =
+                c.lid && c.lid !== c.id
+                    ? c.lid
+                    : c.phoneNumber && c.phoneNumber !== c.id
+                      ? c.phoneNumber
+                      : '';
+            upsertKnownChat(c.id, c.name || '', isGrp, {
+                notify: c.notify || c.verifiedName || '',
+                altChatId: alt
+            });
+        }
+    };
+
+    sock.ev.on('contacts.upsert', ingestContacts);
+    sock.ev.on('contacts.update', ingestContacts);
+
     sock.ev.on('chats.upsert', (chats) => {
         for (const c of chats || []) {
             if (c?.id) upsertKnownChat(c.id, c.name || c.subject || '', c.id.endsWith('@g.us'));
+        }
+    });
+
+    sock.ev.on('chats.update', (chats) => {
+        for (const c of chats || []) {
+            if (c?.id && (c.name || c.subject)) {
+                upsertKnownChat(c.id, c.name || c.subject || '', c.id.endsWith('@g.us'));
+            }
         }
     });
 
@@ -650,14 +955,22 @@ async function startWhatsApp() {
         }
     });
 
-    // Capture initial history sync messages & chat names without triggering replies
-    sock.ev.on('messaging-history.set', ({ chats, messages }) => {
+    // Capture initial history sync messages & contact/chat names without triggering replies
+    sock.ev.on('messaging-history.set', ({ chats, contacts, messages }) => {
+        ingestContacts(contacts);
         for (const c of chats || []) {
             if (c?.id) upsertKnownChat(c.id, c.name || c.subject || '', c.id.endsWith('@g.us'));
         }
         for (const m of messages || []) {
             const jid = m?.key?.remoteJid;
             if (!jid || isJidStatusBroadcast(jid) || isJidBroadcast(jid) || isJidNewsletter(jid)) continue;
+            const altJid = m?.key?.remoteJidAlt || '';
+            const isGrp = jid.endsWith('@g.us');
+            if (!isGrp && (m.pushName || altJid) && !m.key?.fromMe) {
+                upsertKnownChat(jid, '', false, { notify: m.pushName || '', altChatId: altJid });
+            } else if (!isGrp && altJid) {
+                upsertKnownChat(jid, '', false, { altChatId: altJid });
+            }
             const text = extractMessageText(m);
             if (!text) continue;
             const ts = m.messageTimestamp ? new Date(Number(m.messageTimestamp) * 1000).toISOString() : '';
@@ -665,7 +978,9 @@ async function startWhatsApp() {
                 id: m.key.id,
                 sender: getSenderName(m),
                 body: text,
-                time: ts
+                time: ts,
+                fromMe: Boolean(m.key?.fromMe),
+                isBot: false
             });
         }
     });
@@ -682,25 +997,34 @@ async function startWhatsApp() {
             const body = extractMessageText(msg);
             if (!body) continue;
 
-            // Record every non-empty message (live or synced) into rolling buffer for read_chat_messages
+            const isGroup = isJidGroup(chatId);
+            const altChatId = msg?.key?.remoteJidAlt || '';
+            const isBotMsg = isLiveNotify ? isBotSelfMessage(msg, chatId, body) : false;
+
+            if (!isGroup && (msg.pushName || altChatId)) {
+                upsertKnownChat(chatId, '', false, {
+                    notify: !msg.key?.fromMe && msg.pushName ? msg.pushName : '',
+                    altChatId
+                });
+            }
+
+            // Record every non-empty message with fromMe & isBot flags
+            // (so Away style profiling ONLY learns from genuine human owner messages in that chat)
             const ts = msg.messageTimestamp ? new Date(Number(msg.messageTimestamp) * 1000).toISOString() : '';
             store.recordRecentMessage(chatId, {
                 id: msg.key.id,
                 sender: getSenderName(msg),
                 body,
-                time: ts
+                time: ts,
+                fromMe: Boolean(msg.key?.fromMe),
+                isBot: isBotMsg
             });
 
             // Only respond to live incoming/outgoing notifications (never history replay)
             if (!isLiveNotify) continue;
 
             // Never respond to our own bot replies
-            if (isBotSelfMessage(msg, chatId, body)) continue;
-
-            const isGroup = isJidGroup(chatId);
-            if (!isGroup && msg.pushName && !msg.key?.fromMe) {
-                upsertKnownChat(chatId, msg.pushName, false);
-            }
+            if (isBotMsg) continue;
 
             console.log(`📨 [${isGroup ? 'Group' : 'DM'}] Chat ID: ${chatId}`);
             enqueueForChat(chatId, () => handleIncomingMessage(msg, chatId, isGroup, body));

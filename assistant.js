@@ -83,13 +83,55 @@ const ASSISTANT_TOOLS = [
         type: 'function',
         function: {
             name: 'list_chats',
-            description: 'List WhatsApp groups/chats (with optional name search) and active ledgers. Only available in the private Boss Chat.',
+            description: 'List known WhatsApp groups and/or DM contacts (pass groupsOnly=false to include DM contacts). Only available in the private Boss Chat.',
             parameters: {
                 type: 'object',
                 properties: {
-                    query: { type: 'string', description: 'Optional partial chat/group name filter.' },
-                    groupsOnly: { type: 'boolean', description: 'If true, only list group chats (default true).' }
+                    query: { type: 'string', description: 'Optional partial contact/group name filter.' },
+                    groupsOnly: { type: 'boolean', description: 'If true, only list groups; set false to include DM contacts (default true).' }
                 }
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'away_mode',
+            description:
+                'Manage Away Auto-Reply mode (Boss Chat only). Strictly opt-in per named chat: the AI ONLY reads and auto-replies in chats explicitly added via allow_chat when the owner does not reply in time. Actions: status, list_allowed, set_global, allow_chat, remove_chat.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    action: {
+                        type: 'string',
+                        enum: ['status', 'list_allowed', 'set_global', 'allow_chat', 'remove_chat']
+                    },
+                    targetChat: {
+                        type: 'string',
+                        description: 'Contact/chat name, phone number with country code (e.g. "+9198..."), or JID (for allow_chat / remove_chat).'
+                    },
+                    enabled: {
+                        type: 'boolean',
+                        description: 'For set_global: turn Away Mode ON (true) or pause/OFF (false).'
+                    },
+                    delaySeconds: {
+                        type: 'integer',
+                        description: 'Wait seconds before auto-replying if owner does not respond (default 120, range 5-1800).'
+                    },
+                    maxConsecutiveReplies: {
+                        type: 'integer',
+                        description: 'For set_global: max consecutive auto-replies per chat without owner replying (default 3).'
+                    },
+                    instructions: {
+                        type: 'string',
+                        description: 'For allow_chat: optional tone/context instructions just for this chat.'
+                    },
+                    globalNote: {
+                        type: 'string',
+                        description: 'For set_global: optional temporary status note (e.g. "in a meeting until 5pm", or "" to clear).'
+                    }
+                },
+                required: ['action']
             }
         }
     },
@@ -247,12 +289,24 @@ class AIAssistant {
                       .join('\n')
                 : '';
 
+        let awayBlock = '';
+        if (canManageOtherChats) {
+            const away = this.store.getAwayConfig();
+            const allowedList = [
+                ...away.chats.filter((c) => c.enabled).map((c) => c.chatName || c.chatId),
+                ...away.pendingNames.map((p) => `${p.name} (pending)`)
+            ];
+            awayBlock =
+                `\nAway Auto-Reply: ${away.enabled ? 'ON' : 'PAUSED'} (wait=${away.defaultDelaySeconds}s` +
+                `${away.globalNote ? `, note="${away.globalNote}"` : ''}) | Allowed chats: ${allowedList.length > 0 ? allowedList.join(', ') : 'None'}`;
+        }
+
         const customPersona = process.env.AI_SYSTEM_PROMPT
             ? `${process.env.AI_SYSTEM_PROMPT.trim()}\n`
             : '';
 
         const crossChatHint = canManageOtherChats
-            ? `- This is the user's private Boss Chat: you can inspect/configure/record/read ledgers for ANY other WhatsApp group by passing \`targetChat\` (group name) or calling \`list_chats\`.\n`
+            ? `- This is the user's private Boss Chat: you can manage ledgers for other groups, list DMs/groups (\`list_chats\`), and configure Away Auto-Reply (\`away_mode\`) for ONLY the specific contact/chat names the user explicitly allows.\n`
             : `- You may only manage the ledger for THIS current chat.\n`;
 
         return (
@@ -267,7 +321,7 @@ class AIAssistant {
             `${crossChatHint}` +
             `- Use \`memory\` to save/list/delete/clear personal facts & preferences; use \`clear_chat_history\` if asked to reset this chat.\n\n` +
             `This Chat's Ledger: auto=${ledger.enabled ? (ledger.autoReply ? 'ON(reply)' : 'ON(silent)') : 'OFF'}, currency=${ledger.currency || 'none'}, balance=${formatNumber(ledger.balance, 2)}${curr} (${ledger.entryCount} entries)\n` +
-            `Rules:\n${rulesBlock}${otherLedgersBlock}\n\n` +
+            `Rules:\n${rulesBlock}${otherLedgersBlock}${awayBlock}\n\n` +
             `Personal Memories:\n${memoryBlock}`
         );
     }
@@ -290,12 +344,12 @@ class AIAssistant {
         );
     }
 
-    async _callChatAPI(model, messages, tools = ASSISTANT_TOOLS) {
+    async _callChatAPI(model, messages, tools = ASSISTANT_TOOLS, options = {}) {
         const body = {
             model,
             messages,
-            temperature: 0.2,
-            max_tokens: 1500
+            temperature: options.temperature !== undefined ? options.temperature : 0.2,
+            max_tokens: options.maxTokens !== undefined ? options.maxTokens : 1500
         };
 
         if (Array.isArray(tools) && tools.length > 0) {
@@ -338,14 +392,14 @@ class AIAssistant {
         }
     }
 
-    async _callWithFallback(messages, tools = ASSISTANT_TOOLS) {
+    async _callWithFallback(messages, tools = ASSISTANT_TOOLS, options = {}) {
         const modelsToTry = Array.from(new Set([this.primaryModel, ...this.fallbackModels]));
         let lastError = null;
 
         for (let i = 0; i < modelsToTry.length; i++) {
             const model = modelsToTry[i];
             try {
-                const data = await this._callChatAPI(model, messages, tools);
+                const data = await this._callChatAPI(model, messages, tools, options);
                 return { data, model };
             } catch (err) {
                 lastError = err;
@@ -388,7 +442,7 @@ class AIAssistant {
         });
     }
 
-    async _resolveTargetChat(targetChat, context) {
+    async _resolveTargetChat(targetChat, context, options = {}) {
         const { chatId, chatName, chatController } = context;
         if (!targetChat || !String(targetChat).trim()) {
             return { chatId, name: chatName || chatId };
@@ -396,7 +450,7 @@ class AIAssistant {
         if (!chatController || typeof chatController.resolveChat !== 'function') {
             return { chatId, name: chatName || chatId };
         }
-        return await chatController.resolveChat(String(targetChat).trim());
+        return await chatController.resolveChat(String(targetChat).trim(), options);
     }
 
     async _executeToolCall(toolCall, context) {
@@ -468,6 +522,109 @@ class AIAssistant {
                 });
                 console.log(`📋 list_chats(query="${args.query || ''}"): ${Array.isArray(chats) ? chats.length : 'blocked'}`);
                 return chats;
+            }
+
+            if (name === 'away_mode') {
+                if (!context.canManageOtherChats) {
+                    return { error: 'Away Auto-Reply can only be managed from your private Boss Chat.' };
+                }
+                const action = args.action;
+                if (action === 'status' || action === 'list_allowed') {
+                    return this.store.getAwayConfig();
+                }
+                if (action === 'set_global') {
+                    const updated = this.store.setAwayGlobal({
+                        enabled: args.enabled,
+                        defaultDelaySeconds: args.delaySeconds,
+                        maxConsecutiveReplies: args.maxConsecutiveReplies,
+                        globalNote: args.globalNote
+                    });
+                    console.log(
+                        `🌙 away_mode.set_global: enabled=${updated.enabled}, delay=${updated.defaultDelaySeconds}s`
+                    );
+                    return updated;
+                }
+                if (action === 'allow_chat') {
+                    const rawTarget = String(args.targetChat || '').trim();
+                    if (!rawTarget) {
+                        return { error: 'Please specify the contact or chat name to allow.' };
+                    }
+                    if (args.enabled === true) {
+                        this.store.setAwayGlobal({ enabled: true });
+                    }
+                    const resolved = await this._resolveTargetChat(rawTarget, context, {
+                        preferDM: true,
+                        allowPhone: true
+                    });
+                    if (resolved.ambiguous) return resolved;
+
+                    if (resolved.chatId) {
+                        // Never allow the Boss Chat itself to auto-reply as an away contact
+                        if (this.store.isAssistantChat(resolved.chatId)) {
+                            return { error: 'Cannot enable Away Auto-Reply on your own Boss Chat.' };
+                        }
+                        const res = this.store.allowAwayChat({
+                            chatId: resolved.chatId,
+                            altChatId: resolved.altChatId || '',
+                            chatName: resolved.name || rawTarget,
+                            delaySeconds: args.delaySeconds,
+                            instructions: args.instructions
+                        });
+                        const sampleCount = this.store.getOwnerStyleSamples(
+                            resolved.chatId,
+                            15,
+                            resolved.altChatId || ''
+                        ).length;
+                        const awayCfg = this.store.getAwayConfig();
+                        console.log(
+                            `🌙 away_mode.allow_chat(${res.rule.chatName}): id=${resolved.chatId}, samples=${sampleCount}`
+                        );
+                        return {
+                            allowed: true,
+                            pending: false,
+                            awayEnabled: awayCfg.enabled,
+                            defaultDelaySeconds: awayCfg.defaultDelaySeconds,
+                            styleSampleCount: sampleCount,
+                            rule: res.rule
+                        };
+                    }
+
+                    // Contact not seen yet — save pending name rule so it auto-binds on first message
+                    const pendingRes = this.store.allowAwayChat({
+                        chatName: rawTarget,
+                        delaySeconds: args.delaySeconds,
+                        instructions: args.instructions
+                    });
+                    const awayCfg = this.store.getAwayConfig();
+                    console.log(`🌙 away_mode.allow_chat(pending="${rawTarget}")`);
+                    return {
+                        allowed: true,
+                        pending: true,
+                        awayEnabled: awayCfg.enabled,
+                        defaultDelaySeconds: awayCfg.defaultDelaySeconds,
+                        rule: pendingRes.rule,
+                        note: `Saved "${rawTarget}" as a pending away rule because that contact is not in the cache yet. It will auto-bind as soon as they send a message (or pass their phone number with country code, e.g. +91..., to link right now).`
+                    };
+                }
+                if (action === 'remove_chat') {
+                    const rawTarget = String(args.targetChat || '').trim();
+                    if (!rawTarget) {
+                        return { error: 'Please specify the contact or chat name to remove.' };
+                    }
+                    let res = this.store.removeAwayChat(rawTarget);
+                    if (res.removed.length === 0) {
+                        const resolved = await this._resolveTargetChat(rawTarget, context, {
+                            preferDM: true,
+                            allowPhone: true
+                        });
+                        if (resolved.chatId) {
+                            res = this.store.removeAwayChat(resolved.chatId);
+                        }
+                    }
+                    console.log(`🌙 away_mode.remove_chat("${rawTarget}"): removed=${res.removed.length}`);
+                    return { removed: res.removed, remaining: this.store.getAwayConfig().chats.map((c) => c.chatName) };
+                }
+                return { error: `Unknown away_mode action: ${action}` };
             }
 
             if (name === 'read_chat_messages') {
@@ -781,6 +938,98 @@ class AIAssistant {
             model,
             toolEvents
         };
+    }
+
+    /**
+     * Sandboxed, low-token Away Auto-Reply generator.
+     * STRICT PRIVACY FIREWALL:
+     * - Zero tools (cannot touch memories, ledgers, other chats, or settings).
+     * - ONLY reads style samples and recent conversation from THIS explicitly allowed chat.
+     */
+    async generateAwayReply({
+        chatId,
+        altChatId = '',
+        chatName = '',
+        senderName = '',
+        pendingMessages = [],
+        rule = {},
+        globalNote = ''
+    }) {
+        if (!this.isConfigured()) {
+            return { shouldReply: false, reply: '', urgent: false, model: this.primaryModel };
+        }
+
+        const styleSamples = this.store.getOwnerStyleSamples(chatId, 10, altChatId);
+        const recentChat = this.store.getRecentMessages(chatId, 10, altChatId);
+
+        const styleBlock =
+            styleSamples.length > 0
+                ? styleSamples.map((s) => `- ${s.slice(0, 180)}`).join('\n')
+                : '(No prior owner messages in this chat yet — use a brief, natural, warm everyday texting tone.)';
+
+        const threadBlock =
+            recentChat.length > 0
+                ? recentChat
+                      .map((m) => `${m.fromMe ? 'Me' : m.sender || senderName || 'Contact'}: ${m.body.slice(0, 220)}`)
+                      .join('\n')
+                : '(No earlier messages)';
+
+        const newMsgsBlock = pendingMessages.map((m) => `- ${m}`).join('\n');
+        const extraNotes = [
+            globalNote ? `Current away note: ${globalNote}` : '',
+            rule.instructions ? `Special rule for this chat: ${rule.instructions}` : ''
+        ]
+            .filter(Boolean)
+            .join('\n');
+
+        const systemPrompt =
+            `You are replying on WhatsApp for the account owner while they are temporarily away from their phone.\n` +
+            `Now: ${this._formatDate()} | Chat: ${chatName || senderName || 'Contact'}\n` +
+            `${extraNotes ? `${extraNotes}\n` : ''}\n` +
+            `Owner's real texting style in THIS chat (match language, slang, length, punctuation, and casing closely):\n${styleBlock}\n\n` +
+            `Strict Rules:\n` +
+            `1. Reply ONLY as the owner would naturally text — keep it brief (1-2 short lines), natural, never robotic or overly formal.\n` +
+            `2. Do NOT claim to be an AI or assistant unless the owner's special rule asks you to.\n` +
+            `3. NEVER invent facts, prices, schedules, addresses, OTPs, passwords, or make binding promises/money commitments.\n` +
+            `4. If the message requires the owner's real decision, commitment, money, urgent help, or info you don't know, deflect naturally in the owner's tone (e.g. busy right now, will check and reply soon) AND prefix your output with [URGENT] (we will strip that tag before sending).\n` +
+            `5. If no reply is needed (e.g. simple "ok", "thanks", "bye", emoji reaction), output ONLY: NO_REPLY`;
+
+        const userPrompt =
+            `Recent conversation in this chat:\n${threadBlock}\n\n` +
+            `Latest unanswered message(s) from ${senderName || chatName || 'Contact'}:\n${newMsgsBlock}\n\n` +
+            `Write the single best WhatsApp reply (or NO_REPLY):`;
+
+        const messages = [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt }
+        ];
+
+        const { data, model } = await this._callWithFallback(messages, [], {
+            temperature: 0.45,
+            maxTokens: 220
+        });
+
+        let raw = formatWhatsAppText(data?.choices?.[0]?.message?.content || '');
+        if (!raw || /^NO_REPLY\b/i.test(raw)) {
+            return { shouldReply: false, reply: '', urgent: false, model };
+        }
+
+        let urgent = false;
+        if (/^\[URGENT\]\s*/i.test(raw)) {
+            urgent = true;
+            raw = raw.replace(/^\[URGENT\]\s*/i, '').trim();
+        }
+
+        // Strip accidental surrounding quotes models sometimes add
+        if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+            raw = raw.slice(1, -1).trim();
+        }
+
+        if (!raw || /^NO_REPLY\b/i.test(raw)) {
+            return { shouldReply: false, reply: '', urgent: false, model };
+        }
+
+        return { shouldReply: true, reply: raw, urgent, model };
     }
 }
 
