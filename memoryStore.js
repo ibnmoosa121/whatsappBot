@@ -702,6 +702,13 @@ class MemoryStore {
         if (defaultDelaySeconds !== undefined && defaultDelaySeconds !== null) {
             const sec = Math.max(5, Math.min(parseInt(defaultDelaySeconds, 10) || 120, 1800));
             this.awayConfig.defaultDelaySeconds = sec;
+            // Clear stale per-chat delay overrides so changing Wait Before Reply applies to all allowed contacts
+            for (const rule of Object.values(this.awayConfig.chats)) {
+                rule.delaySeconds = null;
+            }
+            for (const p of this.awayConfig.pendingNames) {
+                p.delaySeconds = null;
+            }
         }
         if (maxConsecutiveReplies !== undefined && maxConsecutiveReplies !== null) {
             const cap = Math.max(1, Math.min(parseInt(maxConsecutiveReplies, 10) || 3, 10));
