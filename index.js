@@ -3,11 +3,11 @@ require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
 const qrcode = require('qrcode-terminal');
-const express = require('express');
 const pino = require('pino');
 const { MemoryStore } = require('./memoryStore');
 const { AIAssistant } = require('./assistant');
 const { calculateInput, formatNumber } = require('./calculator');
+const { createWebApp } = require('./webServer');
 
 // Allow overriding the data directory via environment variable for Railway persistent volume
 const DATA_DIR = process.env.DATA_DIR || __dirname;
@@ -584,6 +584,15 @@ async function maybeScheduleAwayReply(msg, chatId, altChatId, isGroup, body) {
                 });
 
                 store.recordAwayAutoReply(snapshot.chatId, snapshot.altChatId);
+                const theirText = snapshot.messages.join(' | ').slice(0, 220);
+                store.addAwayLog({
+                    chatId: snapshot.chatId,
+                    chatName: liveRule.chatName || snapshot.chatName,
+                    incoming: theirText,
+                    reply: res.reply,
+                    urgent: res.urgent,
+                    model: res.model
+                });
                 console.log(
                     `🌙 Away replied to ${liveRule.chatName || snapshot.chatName} using ${res.model} (${res.reply.length} chars${res.urgent ? ', URGENT' : ''})`
                 );
@@ -591,7 +600,6 @@ async function maybeScheduleAwayReply(msg, chatId, altChatId, isGroup, body) {
                 const header = res.urgent
                     ? `🚨 *Urgent Away Reply → ${liveRule.chatName || snapshot.chatName}*`
                     : `🌙 *Away Reply → ${liveRule.chatName || snapshot.chatName}*`;
-                const theirText = snapshot.messages.join(' | ').slice(0, 220);
                 await notifyBossChats(
                     `${header}\n_They said:_ ${theirText}\n_I replied:_ ${res.reply}`,
                     snapshot.chatId
@@ -1032,39 +1040,13 @@ async function startWhatsApp() {
     });
 }
 
-// Express web dashboard (QR login page + health/RAM endpoint)
-const app = express();
-
-app.get('/', (req, res) => {
-    if (currentQR) {
-        res.send(`
-            <html>
-            <body style="display:flex; justify-content:center; align-items:center; height:100vh; font-family: sans-serif; background-color: #f0f2f5; margin: 0;">
-                <div style="text-align:center; padding: 40px; background: white; border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
-                    <h2 style="margin-top: 0; color: #128c7e;">WhatsApp Login (Baileys)</h2>
-                    <p style="color: #666; margin-bottom: 25px;">Scan this QR Code using the WhatsApp app<br/><b>(Settings > Linked Devices > Link a Device)</b></p>
-                    <img src="https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(currentQR)}" alt="QR Code" style="border: 1px solid #ddd; padding: 10px; border-radius: 5px;" />
-                    <p style="color: #888; margin-top: 25px; font-size: 14px;"><em>Code not scanning or expired? Just refresh this page!</em></p>
-                </div>
-            </body>
-            </html>
-        `);
-    } else if (isConnected) {
-        const ramMB = Math.round(process.memoryUsage().rss / (1024 * 1024));
-        res.send(`WhatsApp AI Assistant (Baileys) is connected and running! (RAM: ${ramMB} MB)`);
-    } else {
-        res.send('WhatsApp AI Assistant is connecting... Refresh in a few seconds for QR code if needed.');
-    }
-});
-
-app.get('/health', (req, res) => {
-    res.json({
-        status: isConnected ? 'connected' : currentQR ? 'awaiting_qr' : 'connecting',
-        engine: 'baileys',
-        model: assistant.primaryModel,
-        memoryMB: Math.round(process.memoryUsage().rss / (1024 * 1024)),
-        uptimeSeconds: Math.round(process.uptime())
-    });
+// Authenticated Private Web Chat App + Control Center + /health endpoint
+const app = createWebApp({
+    store,
+    assistant,
+    createChatController,
+    getWhatsAppState: () => ({ isConnected, currentQR }),
+    onAwayChatRemoved: (target) => cancelPendingAwayReply(target)
 });
 
 const PORT = process.env.PORT || 3000;

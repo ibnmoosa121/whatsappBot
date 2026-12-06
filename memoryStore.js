@@ -11,6 +11,7 @@ class MemoryStore {
         this.ledgersFile = path.join(dataDir, 'ledgers.json');
         this.recentMessagesFile = path.join(dataDir, 'recent_messages.json');
         this.awayConfigFile = path.join(dataDir, 'away_config.json');
+        this.awayLogsFile = path.join(dataDir, 'away_logs.json');
         this.knownChatsFile = path.join(dataDir, 'known_chats.json');
 
         fs.mkdirSync(dataDir, { recursive: true });
@@ -69,6 +70,11 @@ class MemoryStore {
         }
         this._knownChatsSaveTimer = null;
         this._seedKnownChatsFromRecent();
+
+        this.awayLogs = this._loadJson(this.awayLogsFile, []);
+        if (!Array.isArray(this.awayLogs)) {
+            this.awayLogs = [];
+        }
 
         // Optional env-configured dedicated assistant chats (comma-separated chat IDs)
         this.envAssistantChats = new Set(
@@ -153,6 +159,15 @@ class MemoryStore {
             totalChars += len;
         }
         return selected;
+    }
+
+    getHistoryEntries(chatId, limit = 40) {
+        const entries = this.history[chatId] || [];
+        return entries.slice(-limit).map((m) => ({
+            role: m.role,
+            content: m.content,
+            ts: m.ts || 0
+        }));
     }
 
     appendHistory(chatId, role, content) {
@@ -883,6 +898,32 @@ class MemoryStore {
             }
         }
         return null;
+    }
+
+    // --- Away Auto-Reply Activity Log (for Web Dashboard) ---
+
+    addAwayLog({ chatId = '', chatName = '', incoming = '', reply = '', urgent = false, model = '' }) {
+        const entry = {
+            id: `away_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            ts: Date.now(),
+            time: new Date().toISOString(),
+            chatId,
+            chatName: chatName || chatId,
+            incoming: String(incoming || '').slice(0, 400),
+            reply: String(reply || '').slice(0, 500),
+            urgent: Boolean(urgent),
+            model: model || ''
+        };
+        this.awayLogs.push(entry);
+        if (this.awayLogs.length > 50) {
+            this.awayLogs = this.awayLogs.slice(-50);
+        }
+        this._saveJson(this.awayLogsFile, this.awayLogs);
+        return entry;
+    }
+
+    getAwayLogs(limit = 25) {
+        return this.awayLogs.slice(-limit).reverse();
     }
 }
 

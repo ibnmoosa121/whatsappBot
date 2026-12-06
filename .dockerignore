@@ -10,6 +10,7 @@ memories.json
 ledgers.json
 recent_messages.json
 away_config.json
+away_logs.json
 known_chats.json
 logs.*.json
 .env
