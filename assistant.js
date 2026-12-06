@@ -349,8 +349,13 @@ class AIAssistant {
             model,
             messages,
             temperature: options.temperature !== undefined ? options.temperature : 0.2,
-            max_tokens: options.maxTokens !== undefined ? options.maxTokens : 1500
+            max_tokens: options.maxTokens !== undefined ? options.maxTokens : 1800
         };
+
+        // Keep reasoning models fast and concise so thinking tokens never starve final output or blow TPM limits
+        if (/gpt-oss/i.test(model)) {
+            body.reasoning_effort = options.reasoningEffort || 'low';
+        }
 
         if (Array.isArray(tools) && tools.length > 0) {
             body.tools = tools;
@@ -986,7 +991,7 @@ class AIAssistant {
             `You are replying on WhatsApp for the account owner while they are temporarily away from their phone.\n` +
             `Now: ${this._formatDate()} | Chat: ${chatName || senderName || 'Contact'}\n` +
             `${extraNotes ? `${extraNotes}\n` : ''}\n` +
-            `Owner's real texting style in THIS chat (match language, slang, length, punctuation, and casing closely):\n${styleBlock}\n\n` +
+            `Owner's real texting style in THIS chat (match ONLY the language, slang, length, punctuation, and tone — NEVER reuse old facts, ETAs, or details from these samples):\n${styleBlock}\n\n` +
             `Strict Rules:\n` +
             `1. Reply ONLY as the owner would naturally text — keep it brief (1-2 short lines), natural, never robotic or overly formal.\n` +
             `2. Do NOT claim to be an AI or assistant unless the owner's special rule asks you to.\n` +
@@ -1004,14 +1009,40 @@ class AIAssistant {
             { role: 'user', content: userPrompt }
         ];
 
-        const { data, model } = await this._callWithFallback(messages, [], {
-            temperature: 0.45,
-            maxTokens: 220
-        });
+        // Give reasoning models (e.g. gpt-oss-120b) generous completion headroom + low reasoning_effort
+        // so thinking tokens never truncate final text into an empty string.
+        const modelsToTry = Array.from(new Set([this.primaryModel, ...this.fallbackModels]));
+        let raw = '';
+        let usedModel = this.primaryModel;
 
-        let raw = formatWhatsAppText(data?.choices?.[0]?.message?.content || '');
+        for (const candidateModel of modelsToTry) {
+            let data;
+            try {
+                data = await this._callChatAPI(candidateModel, messages, [], {
+                    temperature: 0.45,
+                    maxTokens: 1000,
+                    reasoningEffort: 'low'
+                });
+            } catch (err) {
+                console.warn(`⚠️ Away model ${candidateModel} failed (${err.status || err.name}): ${err.message}`);
+                continue;
+            }
+
+            usedModel = candidateModel;
+            const choice = data?.choices?.[0];
+            const content = formatWhatsAppText(choice?.message?.content || '');
+            if (!content) {
+                console.warn(
+                    `⚠️ Away model ${candidateModel} returned empty content (finish_reason=${choice?.finish_reason || 'unknown'}); trying fallback...`
+                );
+                continue;
+            }
+            raw = content;
+            break;
+        }
+
         if (!raw || /^NO_REPLY\b/i.test(raw)) {
-            return { shouldReply: false, reply: '', urgent: false, model };
+            return { shouldReply: false, reply: '', urgent: false, model: usedModel };
         }
 
         let urgent = false;
@@ -1026,10 +1057,10 @@ class AIAssistant {
         }
 
         if (!raw || /^NO_REPLY\b/i.test(raw)) {
-            return { shouldReply: false, reply: '', urgent: false, model };
+            return { shouldReply: false, reply: '', urgent: false, model: usedModel };
         }
 
-        return { shouldReply: true, reply: raw, urgent, model };
+        return { shouldReply: true, reply: raw, urgent, model: usedModel };
     }
 }
 

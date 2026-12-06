@@ -435,9 +435,9 @@ function isTrivialNoReplyMessage(body) {
     if (!cleaned) return true;
     // Pure emoji / symbols (no letters or digits)
     if (!/[\p{L}\p{N}]/u.test(cleaned)) return true;
-    // Common short acknowledgments that do not need a reply
+    // Common pure conversation-enders that do not need a reply (keeps yes/no/questions answerable)
     if (
-        /^(ok+|okay+|kk+|k|hmm+|hm+|yep|yup|yeah|yea|ya|yes|no|nah|nope|haan+|ha+|ji|accha+|acha+|alright|cool|nice|great|super|awesome|thanks+|thank you|thx|ty|tq|shukriya|jazakallah|bye+|goodbye|goodnight|gn|noted|done|fine|sure|got it|np|no problem|welcome|you're welcome|yw)$/i.test(
+        /^(ok+|okay+|kk+|k|hmm+|hm+|thanks+|thank you|thx|ty|tq|shukriya|jazakallah|bye+|goodbye|goodnight|gn|noted|got it|np|no problem|welcome|you're welcome|yw)$/i.test(
             cleaned
         )
     ) {
