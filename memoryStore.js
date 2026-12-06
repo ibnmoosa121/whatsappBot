@@ -13,6 +13,7 @@ class MemoryStore {
         this.awayConfigFile = path.join(dataDir, 'away_config.json');
         this.awayLogsFile = path.join(dataDir, 'away_logs.json');
         this.knownChatsFile = path.join(dataDir, 'known_chats.json');
+        this.ownerStylesFile = path.join(dataDir, 'owner_styles.json');
 
         fs.mkdirSync(dataDir, { recursive: true });
 
@@ -75,6 +76,13 @@ class MemoryStore {
         if (!Array.isArray(this.awayLogs)) {
             this.awayLogs = [];
         }
+
+        this.ownerStyles = this._loadJson(this.ownerStylesFile, {});
+        if (!this.ownerStyles || typeof this.ownerStyles !== 'object' || Array.isArray(this.ownerStyles)) {
+            this.ownerStyles = {};
+        }
+        this._ownerStylesSaveTimer = null;
+        this._seedOwnerStylesFromRecent();
 
         // Optional env-configured dedicated assistant chats (comma-separated chat IDs)
         this.envAssistantChats = new Set(
@@ -518,6 +526,12 @@ class MemoryStore {
             this.recentMessages[chatId] = list.slice(-maxPerChat);
         }
 
+        // Permanently capture genuine human owner messages for per-chat Away style profiling
+        // so bot auto-replies can never evict the owner's real voice from the rolling buffer.
+        if (fromMe && !isBot && !/^\/(ai|calc|bot)\b/i.test(text)) {
+            this._recordOwnerStyleSample(chatId, text);
+        }
+
         // Debounce disk writes to avoid heavy I/O during initial history sync
         if (!this._recentSaveTimer) {
             this._recentSaveTimer = setTimeout(() => {
@@ -612,22 +626,88 @@ class MemoryStore {
         return { key, message: chosen };
     }
 
+    _scheduleOwnerStylesSave() {
+        if (this._ownerStylesSaveTimer) return;
+        this._ownerStylesSaveTimer = setTimeout(() => {
+            this._ownerStylesSaveTimer = null;
+            this._saveJson(this.ownerStylesFile, this.ownerStyles);
+        }, 2000);
+        if (typeof this._ownerStylesSaveTimer.unref === 'function') {
+            this._ownerStylesSaveTimer.unref();
+        }
+    }
+
+    _recordOwnerStyleSample(chatId, text, immediate = false) {
+        const cleaned = String(text || '').trim().slice(0, 220);
+        if (!chatId || cleaned.length < 2) return false;
+        if (/^\/(ai|calc|bot)\b/i.test(cleaned)) return false;
+
+        if (!Array.isArray(this.ownerStyles[chatId])) {
+            this.ownerStyles[chatId] = [];
+        }
+        const samples = this.ownerStyles[chatId];
+        if (samples[samples.length - 1] === cleaned) return false;
+        // Avoid storing exact duplicate samples
+        const existingIdx = samples.indexOf(cleaned);
+        if (existingIdx >= 0) {
+            samples.splice(existingIdx, 1);
+        }
+        samples.push(cleaned);
+        if (samples.length > 25) {
+            this.ownerStyles[chatId] = samples.slice(-25);
+        }
+        if (!immediate) {
+            this._scheduleOwnerStylesSave();
+        }
+        return true;
+    }
+
+    _seedOwnerStylesFromRecent() {
+        let changed = false;
+        for (const [chatId, msgs] of Object.entries(this.recentMessages)) {
+            if (!chatId || !Array.isArray(msgs)) continue;
+            for (const m of msgs) {
+                const isOwner = typeof m.fromMe === 'boolean' ? m.fromMe : m.sender === 'Owner';
+                if (!isOwner || m.isBot) continue;
+                if (this._recordOwnerStyleSample(chatId, m.body, true)) {
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            this._saveJson(this.ownerStylesFile, this.ownerStyles);
+        }
+    }
+
     /**
      * Extracts genuine human messages sent by the owner ONLY from the specified chat
      * (never from other chats, and never AI/bot-generated replies or slash commands).
+     * Uses persistent `ownerStyles` first so heavy auto-reply testing never evicts real voice samples.
      */
     getOwnerStyleSamples(chatId, limit = 15, altChatId = '') {
+        const collected = [];
+        const seen = new Set();
+        const addUnique = (text) => {
+            const clean = String(text || '').trim();
+            if (!clean || /^\/(ai|calc|bot)\b/i.test(clean) || seen.has(clean)) return;
+            seen.add(clean);
+            collected.push(clean);
+        };
+
+        for (const id of [altChatId, chatId].filter(Boolean)) {
+            const saved = this.ownerStyles[id];
+            if (Array.isArray(saved)) {
+                for (const s of saved) addUnique(s);
+            }
+        }
+
         const recent = this.getRecentMessages(chatId, 60, altChatId);
-        return recent
-            .filter((m) => {
-                if (!m.fromMe || m.isBot) return false;
-                const text = String(m.body || '').trim();
-                if (!text) return false;
-                if (/^\/(ai|calc|bot)\b/i.test(text)) return false;
-                return true;
-            })
-            .slice(-limit)
-            .map((m) => m.body);
+        for (const m of recent) {
+            if (!m.fromMe || m.isBot) continue;
+            addUnique(m.body);
+        }
+
+        return collected.slice(-limit);
     }
 
     // --- Persisted Contact & Chat Directory (survives restarts, links LID <-> Phone JIDs) ---

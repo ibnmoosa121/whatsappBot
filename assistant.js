@@ -43,7 +43,7 @@ const ASSISTANT_TOOLS = [
         function: {
             name: 'memory',
             description:
-                'Manage permanent personal long-term memories about the user (save a fact/preference, list all memories, delete by keyword or 1-based index, or clear_all).',
+                'Manage permanent personal long-term memories about the user (save a fact/preference, list all memories, delete by keyword or 1-based index, or clear_all). NEVER store contact-specific Away Auto-Reply or reaction rules here — use away_mode(action="allow_chat", instructions=...) for those.',
             parameters: {
                 type: 'object',
                 properties: {
@@ -325,7 +325,8 @@ class AIAssistant {
             : '';
 
         const crossChatHint = canManageOtherChats
-            ? `- This is the user's private Boss Chat: you can manage ledgers for other groups, list DMs/groups (\`list_chats\`), react to WhatsApp messages (\`react_message\`), and configure Away Auto-Reply (\`away_mode\`) for ONLY the specific contact/chat names the user explicitly allows.\n`
+            ? `- This is the user's private Boss Chat: you can manage ledgers for other groups, list DMs/groups (\`list_chats\`), react to WhatsApp messages (\`react_message\`), and configure Away Auto-Reply (\`away_mode\`) for ONLY the specific contact/chat names the user explicitly allows.\n` +
+              `- IMPORTANT: Away Mode runs in a privacy sandbox and CANNOT read \`memory\`. Whenever the user gives reply, tone, or emoji reaction instructions for a specific contact's Away Mode, ALWAYS save them via \`away_mode\`(action="allow_chat", targetChat="...", instructions="...") instead of \`memory\`.\n`
             : `- You may only manage the ledger or react inside THIS current chat.\n`;
 
         return (
@@ -407,12 +408,57 @@ class AIAssistant {
                 const err = new Error(parsed?.error?.message || `HTTP ${response.status}`);
                 err.status = response.status;
                 err.details = parsed;
+                const retryHeader = response.headers.get('retry-after');
+                if (retryHeader && Number.isFinite(Number(retryHeader))) {
+                    err.retryAfterSec = Number(retryHeader);
+                }
                 throw err;
             }
 
             return parsed;
         } finally {
             clearTimeout(timeout);
+        }
+    }
+
+    _getShortRateLimitWaitMs(err) {
+        if (!err || err.status !== 429) return 0;
+        const msg = String(err.message || '');
+        // Do not sleep on daily quota exhaustion (TPD / RPD) or multi-minute waits
+        if (/tokens per day|requests per day|\bTPD\b|\bRPD\b/i.test(msg)) {
+            return 0;
+        }
+        if (/try again in\s+\d+\s*(h|m)/i.test(msg)) {
+            return 0;
+        }
+        let sec = 0;
+        const secMatch = msg.match(/try again in\s+(\d+(?:\.\d+)?)\s*s/i);
+        if (secMatch) {
+            sec = parseFloat(secMatch[1]);
+        } else if (Number.isFinite(err.retryAfterSec) && err.retryAfterSec > 0) {
+            sec = err.retryAfterSec;
+        } else if (/tokens per minute|requests per minute|\bTPM\b|\bRPM\b/i.test(msg)) {
+            sec = 5;
+        }
+        if (sec > 0 && sec <= 15) {
+            return Math.ceil(sec * 1000) + 400;
+        }
+        return 0;
+    }
+
+    async _callModelWithShortRetry(model, messages, tools, options = {}) {
+        try {
+            return await this._callChatAPI(model, messages, tools, options);
+        } catch (err) {
+            const waitMs = this._getShortRateLimitWaitMs(err);
+            if (waitMs > 0) {
+                console.log(
+                    `⏳ Model ${model} hit short per-minute rate limit; waiting ${(waitMs / 1000).toFixed(1)}s to retry same model...`
+                );
+                await new Promise((resolve) => setTimeout(resolve, waitMs));
+                return await this._callChatAPI(model, messages, tools, options);
+            }
+            throw err;
         }
     }
 
@@ -423,7 +469,7 @@ class AIAssistant {
         for (let i = 0; i < modelsToTry.length; i++) {
             const model = modelsToTry[i];
             try {
-                const data = await this._callChatAPI(model, messages, tools, options);
+                const data = await this._callModelWithShortRetry(model, messages, tools, options);
                 return { data, model };
             } catch (err) {
                 lastError = err;
@@ -1064,7 +1110,7 @@ class AIAssistant {
         for (const candidateModel of modelsToTry) {
             let data;
             try {
-                data = await this._callChatAPI(candidateModel, messages, [], {
+                data = await this._callModelWithShortRetry(candidateModel, messages, [], {
                     temperature: 0.45,
                     maxTokens: 1000,
                     reasoningEffort: 'low'

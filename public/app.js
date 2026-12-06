@@ -48,6 +48,7 @@
   let pollTimer = null;
   let isSending = false;
   let toastTimer = null;
+  let primaryModel = '';
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -134,7 +135,7 @@
     }, 15000);
   }
 
-  function appendMessageBubble({ role, content, ts, id }) {
+  function appendMessageBubble({ role, content, ts, id, model }) {
     emptyHints.classList.add('hidden');
     const row = document.createElement('div');
     row.className = `msg-row ${role === 'user' ? 'user' : 'assistant'}`;
@@ -149,10 +150,17 @@
     }
     row.appendChild(bubble);
 
-    if (ts) {
+    if (ts || model) {
       const meta = document.createElement('div');
       meta.className = 'msg-meta';
-      meta.textContent = formatTime(ts);
+      const parts = [];
+      if (ts) parts.push(formatTime(ts));
+      if (role !== 'user' && model) {
+        const shortModel = String(model).split('/').pop();
+        const isFallback = primaryModel && model !== primaryModel && model !== 'calculator';
+        parts.push(isFallback ? `${shortModel} (fallback)` : shortModel);
+      }
+      meta.textContent = parts.join(' · ');
       row.appendChild(meta);
     }
 
@@ -177,6 +185,7 @@
 
   function renderDashboard(data) {
     const wa = data.whatsapp || {};
+    if (wa.model) primaryModel = wa.model;
     waDot.className = `status-dot ${wa.connected ? 'online' : 'warn'}`;
     waStatusText.textContent = wa.connected
       ? `WhatsApp online · ${wa.ramMB} MB`
@@ -359,7 +368,12 @@
         body: JSON.stringify({ message: trimmed })
       });
       typingRow.remove();
-      appendMessageBubble({ role: 'assistant', content: data.reply, ts: data.ts || Date.now() });
+      appendMessageBubble({
+        role: 'assistant',
+        content: data.reply,
+        ts: data.ts || Date.now(),
+        model: data.model || ''
+      });
       loadDashboard().catch(() => {});
     } catch (err) {
       typingRow.remove();
