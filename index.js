@@ -115,6 +115,18 @@ async function sendBotMessage(chatId, text) {
     return sentIds;
 }
 
+async function sendReaction(chatId, key, emoji) {
+    if (!sock || !isConnected) throw new Error('WhatsApp socket not connected yet.');
+    if (!chatId || !key || !key.id) throw new Error('Missing WhatsApp message key for reaction.');
+    const targetJid = key.remoteJid || chatId;
+    await sock.sendMessage(targetJid, {
+        react: {
+            text: String(emoji || ''),
+            key
+        }
+    });
+}
+
 function upsertKnownChat(chatId, name, isGroup, extra = {}) {
     if (!chatId || chatId === 'status@broadcast') return;
     store.upsertKnownChat(chatId, {
@@ -339,6 +351,31 @@ function createChatController({ currentChatId, currentChatName, canManageOtherCh
         async fetchRecentMessages(targetChatId, limit = 25) {
             const known = store.getKnownChat(targetChatId);
             return store.getRecentMessages(targetChatId, limit, known?.altChatId || '');
+        },
+
+        async reactToMessage({ targetChatId, altChatId = '', emoji = '', matchText = '', includeOwn = false }) {
+            if (!targetChatId || targetChatId === 'web_boss_chat') {
+                return { ok: false, error: 'Please specify which WhatsApp contact or group chat to react in.' };
+            }
+            if (!canManageOtherChats && targetChatId !== currentChatId) {
+                return { ok: false, error: 'Reacting in other chats is only allowed from your Boss Chat or Web Chat.' };
+            }
+            const known = store.getKnownChat(targetChatId);
+            const found = store.findRecentMessageKey(
+                targetChatId,
+                { matchText, includeOwn },
+                altChatId || known?.altChatId || ''
+            );
+            if (!found) {
+                return { ok: false, error: 'No recent WhatsApp message with an ID was found in that chat to react to.' };
+            }
+            await sendReaction(found.key.remoteJid || targetChatId, found.key, emoji);
+            return {
+                ok: true,
+                emoji: emoji || '(removed)',
+                reactedTo: found.message.body.slice(0, 120),
+                sender: found.message.sender
+            };
         }
     };
 }
@@ -506,9 +543,11 @@ async function maybeScheduleAwayReply(msg, chatId, altChatId, isGroup, body) {
     }
 
     const existing = pendingAwayTimers.get(ruleKey);
+    const hasReactionRule = /\breact|emoji\b/i.test(`${rule.instructions || ''} ${awayCfg.globalNote || ''}`);
 
     // 0-token skip for trivial messages if there isn't already a real pending message waiting
-    if (!existing && isTrivialNoReplyMessage(body)) {
+    // (unless the owner explicitly configured reaction instructions for this chat)
+    if (!existing && !hasReactionRule && isTrivialNoReplyMessage(body)) {
         console.log(`🌙 Away skipped trivial message in ${rule.chatName || chatName} (0 tokens).`);
         return;
     }
@@ -520,6 +559,7 @@ async function maybeScheduleAwayReply(msg, chatId, altChatId, isGroup, body) {
         altChatId: altChatId || rule.altChatId || '',
         chatName: rule.chatName || chatName,
         senderName,
+        lastMsgKey: null,
         messages: []
     };
 
@@ -527,6 +567,14 @@ async function maybeScheduleAwayReply(msg, chatId, altChatId, isGroup, body) {
     entry.chatId = chatId; // Reply on the exact JID the contact just messaged from
     if (altChatId) entry.altChatId = altChatId;
     entry.senderName = senderName;
+    if (msg?.key?.id) {
+        entry.lastMsgKey = {
+            remoteJid: msg.key.remoteJid || chatId,
+            id: msg.key.id,
+            fromMe: Boolean(msg.key.fromMe),
+            ...(msg.key.participant ? { participant: msg.key.participant } : {})
+        };
+    }
     entry.messages.push(body);
     if (entry.messages.length > 8) {
         entry.messages = entry.messages.slice(-8);
@@ -561,47 +609,59 @@ async function maybeScheduleAwayReply(msg, chatId, altChatId, isGroup, body) {
                     globalNote: liveCfg.globalNote || ''
                 });
 
-                if (!res.shouldReply || !res.reply) {
+                if (!res.shouldReply || (!res.reply && !res.reaction)) {
                     console.log(`🌙 Away decided NO_REPLY for ${liveRule.chatName || snapshot.chatName}`);
                     return;
                 }
 
-                // Brief typing presence for a natural human cadence
-                await setTyping(snapshot.chatId, true);
-                await new Promise((r) => setTimeout(r, 1200));
-                const sentIds = await sendBotMessage(snapshot.chatId, res.reply);
-                await setTyping(snapshot.chatId, false);
+                if (res.reaction && snapshot.lastMsgKey) {
+                    await sendReaction(snapshot.chatId, snapshot.lastMsgKey, res.reaction);
+                }
 
-                // Record in recent thread (marked isBot: true so style profiling ignores it,
-                // while deduplicated by ID if Baileys also echoes it in messages.upsert)
-                store.recordRecentMessage(snapshot.chatId, {
-                    id: sentIds[0] || '',
-                    sender: 'Owner',
-                    body: res.reply,
-                    time: new Date().toISOString(),
-                    fromMe: true,
-                    isBot: true
-                });
+                if (res.reply) {
+                    // Brief typing presence for a natural human cadence
+                    await setTyping(snapshot.chatId, true);
+                    await new Promise((r) => setTimeout(r, 1200));
+                    const sentIds = await sendBotMessage(snapshot.chatId, res.reply);
+                    await setTyping(snapshot.chatId, false);
+
+                    // Record in recent thread (marked isBot: true so style profiling ignores it,
+                    // while deduplicated by ID if Baileys also echoes it in messages.upsert)
+                    store.recordRecentMessage(snapshot.chatId, {
+                        id: sentIds[0] || '',
+                        sender: 'Owner',
+                        body: res.reply,
+                        time: new Date().toISOString(),
+                        fromMe: true,
+                        isBot: true
+                    });
+                }
 
                 store.recordAwayAutoReply(snapshot.chatId, snapshot.altChatId);
                 const theirText = snapshot.messages.join(' | ').slice(0, 220);
+                const actionSummary = [
+                    res.reaction ? `[Reacted ${res.reaction}]` : '',
+                    res.reply || ''
+                ]
+                    .filter(Boolean)
+                    .join(' ');
                 store.addAwayLog({
                     chatId: snapshot.chatId,
                     chatName: liveRule.chatName || snapshot.chatName,
                     incoming: theirText,
-                    reply: res.reply,
+                    reply: actionSummary,
                     urgent: res.urgent,
                     model: res.model
                 });
                 console.log(
-                    `🌙 Away replied to ${liveRule.chatName || snapshot.chatName} using ${res.model} (${res.reply.length} chars${res.urgent ? ', URGENT' : ''})`
+                    `🌙 Away responded to ${liveRule.chatName || snapshot.chatName} using ${res.model} (${actionSummary.length} chars${res.reaction ? `, react=${res.reaction}` : ''}${res.urgent ? ', URGENT' : ''})`
                 );
 
                 const header = res.urgent
                     ? `🚨 *Urgent Away Reply → ${liveRule.chatName || snapshot.chatName}*`
                     : `🌙 *Away Reply → ${liveRule.chatName || snapshot.chatName}*`;
                 await notifyBossChats(
-                    `${header}\n_They said:_ ${theirText}\n_I replied:_ ${res.reply}`,
+                    `${header}\n_They said:_ ${theirText}\n_I replied:_ ${actionSummary}`,
                     snapshot.chatId
                 );
             } catch (err) {
@@ -678,13 +738,21 @@ async function handlePassiveAccountant(msg, chatId, isGroup, body) {
     try {
         const senderName = getSenderName(msg);
         const chatName = await getChatName(chatId, isGroup);
-        const { shouldReply, reply, model } = await assistant.processAccountantMessage({
+        const { shouldReply, reply, reactEmoji, model } = await assistant.processAccountantMessage({
             chatId,
             chatName,
             userText: body,
             isGroup,
             senderName
         });
+
+        if (reactEmoji && msg?.key?.id) {
+            try {
+                await sendReaction(chatId, msg.key, reactEmoji);
+            } catch (reactErr) {
+                console.warn(`⚠️ Accountant reaction failed in ${chatName}:`, reactErr.message);
+            }
+        }
 
         if (shouldReply && reply) {
             console.log(`📒 Accountant replied in ${chatName} using ${model}`);
@@ -984,6 +1052,7 @@ async function startWhatsApp() {
             const ts = m.messageTimestamp ? new Date(Number(m.messageTimestamp) * 1000).toISOString() : '';
             store.recordRecentMessage(jid, {
                 id: m.key.id,
+                participant: m.key?.participant || '',
                 sender: getSenderName(m),
                 body: text,
                 time: ts,
@@ -1021,6 +1090,7 @@ async function startWhatsApp() {
             const ts = msg.messageTimestamp ? new Date(Number(msg.messageTimestamp) * 1000).toISOString() : '';
             store.recordRecentMessage(chatId, {
                 id: msg.key.id,
+                participant: msg.key?.participant || '',
                 sender: getSenderName(msg),
                 body,
                 time: ts,

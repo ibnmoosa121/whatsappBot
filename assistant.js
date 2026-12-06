@@ -154,6 +154,7 @@ const ASSISTANT_TOOLS = [
                     },
                     enabled: { type: 'boolean', description: 'For configure: auto-watch +/- messages in target chat.' },
                     autoReply: { type: 'boolean', description: 'For configure: reply in that chat on each entry (true) or track silently (false).' },
+                    reactEmoji: { type: 'string', description: 'For configure: optional emoji to react with on recorded entries (e.g. "✅"), or "" to disable.' },
                     currency: { type: 'string', description: 'For configure: currency code (SAR, USD, INR, etc.).' },
                     addRule: { type: 'string', description: 'For configure: ALWAYS pass any accounting rule taught by the user here.' },
                     removeRule: { type: 'string', description: 'For configure: keyword of rule to remove.' },
@@ -197,6 +198,24 @@ const ASSISTANT_TOOLS = [
                     targetChat: { type: 'string', description: 'Optional group/chat name or ID (e.g. "SBT"). Omit for current chat.' },
                     limit: { type: 'integer', description: 'Number of messages to read (default 25, max 50).' }
                 }
+            }
+        }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'react_message',
+            description:
+                'Send (or remove) a WhatsApp emoji reaction on a recent message in the current chat or another named WhatsApp chat/contact (from Boss/Web Chat). Pass empty string "" as emoji to remove a reaction.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    targetChat: { type: 'string', description: 'Contact/group name, phone number, or JID (required from Web Chat; omit for current WhatsApp chat).' },
+                    emoji: { type: 'string', description: 'Single emoji to react with (e.g. "👍", "❤️", "✅", "😂"), or "" to remove reaction.' },
+                    matchText: { type: 'string', description: 'Optional text snippet to pick a specific recent message instead of the latest one.' },
+                    includeOwn: { type: 'boolean', description: 'If true, allow reacting to the owner own message instead of preferring the contact latest message (default false).' }
+                },
+                required: ['emoji']
             }
         }
     }
@@ -306,8 +325,8 @@ class AIAssistant {
             : '';
 
         const crossChatHint = canManageOtherChats
-            ? `- This is the user's private Boss Chat: you can manage ledgers for other groups, list DMs/groups (\`list_chats\`), and configure Away Auto-Reply (\`away_mode\`) for ONLY the specific contact/chat names the user explicitly allows.\n`
-            : `- You may only manage the ledger for THIS current chat.\n`;
+            ? `- This is the user's private Boss Chat: you can manage ledgers for other groups, list DMs/groups (\`list_chats\`), react to WhatsApp messages (\`react_message\`), and configure Away Auto-Reply (\`away_mode\`) for ONLY the specific contact/chat names the user explicitly allows.\n`
+            : `- You may only manage the ledger or react inside THIS current chat.\n`;
 
         return (
             `${customPersona}` +
@@ -632,6 +651,30 @@ class AIAssistant {
                 return { error: `Unknown away_mode action: ${action}` };
             }
 
+            if (name === 'react_message') {
+                if (!chatController || typeof chatController.reactToMessage !== 'function') {
+                    return { error: 'WhatsApp reactions are not available in this context.' };
+                }
+                const resolved = await this._resolveTargetChat(args.targetChat, context, {
+                    preferDM: true,
+                    allowPhone: true
+                });
+                if (resolved.error || resolved.ambiguous) return resolved;
+
+                const emoji = typeof args.emoji === 'string' ? args.emoji.trim() : '';
+                const res = await chatController.reactToMessage({
+                    targetChatId: resolved.chatId,
+                    altChatId: resolved.altChatId || '',
+                    emoji,
+                    matchText: args.matchText || '',
+                    includeOwn: Boolean(args.includeOwn)
+                });
+                console.log(
+                    `😀 react_message(${resolved.name || resolved.chatId}): ${emoji || '(remove)'} -> ${res.ok ? 'ok' : res.error}`
+                );
+                return { chatName: resolved.name || resolved.chatId, ...res };
+            }
+
             if (name === 'read_chat_messages') {
                 const resolved = await this._resolveTargetChat(args.targetChat, context);
                 if (resolved.error || resolved.ambiguous) return resolved;
@@ -690,6 +733,7 @@ class AIAssistant {
                         chatName: updated.chatName || targetId,
                         enabled: updated.enabled,
                         autoReply: updated.autoReply,
+                        reactEmoji: updated.reactEmoji || '',
                         currency: updated.currency,
                         rules: updated.rules,
                         balance: updated.balance
@@ -940,6 +984,7 @@ class AIAssistant {
         return {
             shouldReply,
             reply: shouldReply ? confirmation : '',
+            reactEmoji: ledger.reactEmoji || '',
             model,
             toolEvents
         };
@@ -961,7 +1006,7 @@ class AIAssistant {
         globalNote = ''
     }) {
         if (!this.isConfigured()) {
-            return { shouldReply: false, reply: '', urgent: false, model: this.primaryModel };
+            return { shouldReply: false, reply: '', reaction: '', urgent: false, model: this.primaryModel };
         }
 
         const styleSamples = this.store.getOwnerStyleSamples(chatId, 10, altChatId);
@@ -997,7 +1042,8 @@ class AIAssistant {
             `2. Do NOT claim to be an AI or assistant unless the owner's special rule asks you to.\n` +
             `3. NEVER invent facts, prices, schedules, addresses, OTPs, passwords, or make binding promises/money commitments.\n` +
             `4. If the message requires the owner's real decision, commitment, money, urgent help, or info you don't know, deflect naturally in the owner's tone (e.g. busy right now, will check and reply soon) AND prefix your output with [URGENT] (we will strip that tag before sending).\n` +
-            `5. If no reply is needed (e.g. simple "ok", "thanks", "bye", emoji reaction), output ONLY: NO_REPLY`;
+            `5. Emoji reactions: ONLY if the owner's special rule or away note explicitly asks you to react with an emoji, prefix your output with [REACT:<emoji>] (either alone for reaction-only, or followed by your short text reply). NEVER add [REACT:...] unless explicitly instructed.\n` +
+            `6. If no reply is needed (e.g. simple "ok", "thanks", "bye", emoji reaction), output ONLY: NO_REPLY`;
 
         const userPrompt =
             `Recent conversation in this chat:\n${threadBlock}\n\n` +
@@ -1042,13 +1088,23 @@ class AIAssistant {
         }
 
         if (!raw || /^NO_REPLY\b/i.test(raw)) {
-            return { shouldReply: false, reply: '', urgent: false, model: usedModel };
+            return { shouldReply: false, reply: '', reaction: '', urgent: false, model: usedModel };
         }
 
         let urgent = false;
-        if (/^\[URGENT\]\s*/i.test(raw)) {
-            urgent = true;
-            raw = raw.replace(/^\[URGENT\]\s*/i, '').trim();
+        let reaction = '';
+
+        // Parse optional [URGENT] and [REACT:<emoji>] tags in either order
+        for (let pass = 0; pass < 2; pass++) {
+            if (/^\[URGENT\]\s*/i.test(raw)) {
+                urgent = true;
+                raw = raw.replace(/^\[URGENT\]\s*/i, '').trim();
+            }
+            const reactMatch = raw.match(/^\[REACT:([^\]]+)\]\s*/i);
+            if (reactMatch) {
+                reaction = reactMatch[1].trim();
+                raw = raw.slice(reactMatch[0].length).trim();
+            }
         }
 
         // Strip accidental surrounding quotes models sometimes add
@@ -1056,11 +1112,15 @@ class AIAssistant {
             raw = raw.slice(1, -1).trim();
         }
 
-        if (!raw || /^NO_REPLY\b/i.test(raw)) {
-            return { shouldReply: false, reply: '', urgent: false, model: usedModel };
+        if (/^NO_REPLY\b/i.test(raw)) {
+            raw = '';
         }
 
-        return { shouldReply: true, reply: raw, urgent, model: usedModel };
+        if (!raw && !reaction) {
+            return { shouldReply: false, reply: '', reaction: '', urgent: false, model: usedModel };
+        }
+
+        return { shouldReply: true, reply: raw, reaction, urgent, model: usedModel };
     }
 }
 

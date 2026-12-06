@@ -288,6 +288,7 @@ class MemoryStore {
                 chatName: '',
                 enabled: false,
                 autoReply: true,
+                reactEmoji: '',
                 currency: '',
                 rules: [],
                 balance: 0,
@@ -303,6 +304,7 @@ class MemoryStore {
                 chatName: '',
                 enabled: false,
                 autoReply: true,
+                reactEmoji: '',
                 currency: '',
                 rules: [],
                 balance: 0,
@@ -352,6 +354,9 @@ class MemoryStore {
         }
         if (typeof options.autoReply === 'boolean') {
             ledger.autoReply = options.autoReply;
+        }
+        if (typeof options.reactEmoji === 'string') {
+            ledger.reactEmoji = options.reactEmoji.trim();
         }
         if (typeof options.currency === 'string') {
             ledger.currency = options.currency.trim().toUpperCase();
@@ -482,7 +487,7 @@ class MemoryStore {
 
     recordRecentMessage(
         chatId,
-        { id = '', sender = 'Unknown', body = '', time = '', fromMe = false, isBot = false }
+        { id = '', sender = 'Unknown', body = '', time = '', fromMe = false, isBot = false, participant = '' }
     ) {
         const text = String(body || '').trim();
         if (!chatId || !text) return;
@@ -499,6 +504,8 @@ class MemoryStore {
 
         list.push({
             id: id || undefined,
+            remoteJid: chatId,
+            participant: participant || undefined,
             sender: sender || 'Unknown',
             body: text.slice(0, 1000),
             time: time || new Date().toISOString(),
@@ -542,12 +549,67 @@ class MemoryStore {
         }
 
         return combined.slice(-limit).map((m) => ({
+            id: m.id || '',
+            remoteJid: m.remoteJid || chatId,
+            participant: m.participant || '',
             sender: m.sender,
             body: m.body,
             time: m.time,
             fromMe: typeof m.fromMe === 'boolean' ? m.fromMe : m.sender === 'Owner',
             isBot: Boolean(m.isBot)
         }));
+    }
+
+    /**
+     * Locates the Baileys message key for a recent message in a chat so the bot can react to it.
+     */
+    findRecentMessageKey(chatId, { messageId = '', matchText = '', includeOwn = false } = {}, altChatId = '') {
+        const msgs = this.getRecentMessages(chatId, 40, altChatId);
+        const withId = msgs.filter((m) => m.id);
+        if (withId.length === 0) return null;
+
+        let chosen = null;
+        if (messageId) {
+            chosen = withId.find((m) => m.id === messageId) || null;
+        } else if (matchText) {
+            const q = String(matchText).trim().toLowerCase();
+            for (let i = withId.length - 1; i >= 0; i--) {
+                const m = withId[i];
+                if (!includeOwn && m.fromMe) continue;
+                if (m.body.toLowerCase().includes(q)) {
+                    chosen = m;
+                    break;
+                }
+            }
+            // Fallback: search all messages including own if no match found
+            if (!chosen) {
+                for (let i = withId.length - 1; i >= 0; i--) {
+                    if (withId[i].body.toLowerCase().includes(q)) {
+                        chosen = withId[i];
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (let i = withId.length - 1; i >= 0; i--) {
+                const m = withId[i];
+                if (!includeOwn && m.fromMe) continue;
+                chosen = m;
+                break;
+            }
+            if (!chosen) chosen = withId[withId.length - 1];
+        }
+
+        if (!chosen) return null;
+        const key = {
+            remoteJid: chosen.remoteJid || chatId,
+            id: chosen.id,
+            fromMe: Boolean(chosen.fromMe)
+        };
+        if (chosen.participant) {
+            key.participant = chosen.participant;
+        }
+        return { key, message: chosen };
     }
 
     /**
