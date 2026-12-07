@@ -1,5 +1,0 @@
-services:
-  - type: web
-    name: whatsapp-bot
-    env: docker
-    dockerfilePath: ./Dockerfile

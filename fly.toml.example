@@ -1,4 +1,11 @@
-app = "ibnmoosa-whatsbot"
+# Copy to fly.toml and set your own unique Fly.io app name:
+#   cp fly.toml.example fly.toml
+#   fly apps create your-whatsbot-app
+#   fly volumes create whatsbot_data --region fra --size 1
+#   fly secrets set GROQ_API_KEY=... WEB_PASSWORD=...
+#   fly deploy --ha=false --remote-only
+
+app = "your-whatsbot-app"
 primary_region = "fra"
 swap_size_mb = 512
 
@@ -8,7 +15,7 @@ swap_size_mb = 512
   PORT = "3000"
   DATA_DIR = "/data"
   AI_MODEL = "openai/gpt-oss-120b"
-  BOT_TIMEZONE = "Asia/Kolkata"
+  BOT_TIMEZONE = "UTC"
   NODE_OPTIONS = "--max-old-space-size=192"
 
 [mounts]

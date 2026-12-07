@@ -13,4 +13,6 @@ away_config.json
 away_logs.json
 known_chats.json
 owner_styles.json
+logs.*.json
+fly.toml
 .env
