@@ -774,9 +774,31 @@ async function handleIncomingMessage(msg, chatId, isGroup, body) {
         store.resetAwayConsecutive(chatId, altChatId);
     }
 
-    // Strict Owner-Only Lock: ONLY you can invoke /ai, /calc, /bot, or Boss Chat
+    // /calc is open to everyone (runs locally in JS — 0 AI tokens, zero access to private data)
+    const calcMatch = body.match(/^\/calc(?:\s+([\s\S]+))?$/i);
+    if (calcMatch) {
+        const arg = (calcMatch[1] || '').trim();
+        if (!arg) {
+            await sendBotMessage(
+                chatId,
+                '🧮 *Examples:*\n• `/calc 55648 + 55645`\n• `/calc 100000 / 3.82 + 100`\n• `/calc + 100` _(chains onto previous result)_'
+            );
+            return;
+        }
+        try {
+            const prev = lastCalcResults.has(chatId) ? lastCalcResults.get(chatId) : null;
+            const result = calculateInput(arg, prev);
+            lastCalcResults.set(chatId, result.rounded2);
+            await sendBotMessage(chatId, formatCalcReply(result));
+        } catch (err) {
+            await sendBotMessage(chatId, `⚠️ Couldn't calculate that: ${err.message}`);
+        }
+        return;
+    }
+
+    // Strict Owner-Only Lock: ONLY you can invoke /ai, /bot, or Boss Chat
     if (isOwner) {
-        const cmdMatch = body.match(/^\/(ai|calc|bot)(?:\s+([\s\S]+))?$/i);
+        const cmdMatch = body.match(/^\/(ai|bot)(?:\s+([\s\S]+))?$/i);
 
         if (cmdMatch) {
             const cmd = cmdMatch[1].toLowerCase();
@@ -808,25 +830,6 @@ async function handleIncomingMessage(msg, chatId, isGroup, body) {
                     return;
                 }
                 await sendBotMessage(chatId, formatBotStatusMessage(chatId));
-                return;
-            }
-
-            if (cmd === 'calc') {
-                if (!arg) {
-                    await sendBotMessage(
-                        chatId,
-                        '🧮 *Examples:*\n• `/calc 55648 + 55645`\n• `/calc 100000 / 3.82 + 100`\n• `/calc + 100` _(chains onto previous result)_'
-                    );
-                    return;
-                }
-                try {
-                    const prev = lastCalcResults.has(chatId) ? lastCalcResults.get(chatId) : null;
-                    const result = calculateInput(arg, prev);
-                    lastCalcResults.set(chatId, result.rounded2);
-                    await sendBotMessage(chatId, formatCalcReply(result));
-                } catch (err) {
-                    await sendBotMessage(chatId, `⚠️ Couldn't calculate that: ${err.message}`);
-                }
                 return;
             }
 
